@@ -1,0 +1,2863 @@
+if not game:IsLoaded() then
+	game.Loaded:Wait()
+end
+
+local MM2_PLACE_ID = 142823291
+if game.PlaceId ~= MM2_PLACE_ID then return end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+	task.wait(0.1)
+	LocalPlayer = Players.LocalPlayer
+end
+local env = (getgenv and getgenv()) or _G
+
+local DEFAULT_SPEED = 23
+local MIN_SPEED, MAX_SPEED = 10, 50
+local LIFT = Vector3.new(0, 1.5, 0)
+local TURN_SPEED = 7
+local MAX_TURN = 9
+local LOOK_SPEED = 6
+local MAX_LOOK = 5
+local REACH = 1.5
+local LOOK_AHEAD = 0.8
+
+local COURSE_WINDOW = 0.35
+local AIM_MISS = 3
+
+local MAX_FLAT_SPEED, MAX_UP_SPEED, MAX_SPIN = 150, 200, 60
+
+local SHOT_TRIES = 8
+local SHOT_PAUSE = 3.5
+local SHOT_WINDOW = 0.25
+local SHOT_BEND = math.rad(3)
+local SHOT_LAG = 0.06
+local COIN_TOUCH = 4.5
+local SIGNAL_PATH = 0.2
+local SIGNAL_BEND = math.rad(15)
+local COIN_IDLE = 4
+local LAG_BAD = 0.15
+local SHOT_CLEAR = 4
+local SHOT_COIN_FAR = 25
+local SHOT_STILL = 1
+local SHOT_PICKY = 8
+local SHOT_PATIENCE = 15
+local SPOT_ROOM = 4
+local SPOT_FAR = 45
+local SPOT_WAIT = 0.3
+local OWN_WAIT = 20
+local PVP_WAIT = 1.5
+
+local BOT_RANK = {}
+local OWN_BOTS = setmetatable({}, { __index = function(_, name)
+	return BOT_RANK[tostring(name):lower()] ~= nil or nil
+end })
+
+if env.__MM2MenuStop then pcall(env.__MM2MenuStop) end
+local running = true
+local connections = {}
+local function connect(signal, handler)
+	table.insert(connections, signal:Connect(handler))
+end
+
+local FOLDER = "mm2_menu"
+local CONFIG_FILE = FOLDER .. "/settings.json"
+local LOG_FILE = FOLDER .. "/" .. LocalPlayer.Name .. ".log"
+local LOG_MAX_SIZE = 300000
+local canSave = writefile ~= nil and appendfile ~= nil and readfile ~= nil and isfile ~= nil
+
+local config = { autoFarm = true, antiTilt = true, autoEnd = true, optimization = false, speed = DEFAULT_SPEED, defaultSpeed = DEFAULT_SPEED, open = true, tab = "main", x = -1, y = -1, layout = 2,
+	winter = false, iconX = 12, iconY = 60, style = 2, bgColor = "2a2a2c", tabColor = "eb4854", textColor = "f5f8ff",
+	autoHop = false, accounts = "" }
+
+local function readConfig()
+	for _ = 1, 5 do
+		local ok, saved = pcall(function()
+			return isfile(CONFIG_FILE) and HttpService:JSONDecode(readfile(CONFIG_FILE)) or {}
+		end)
+		if ok and type(saved) == "table" then return saved end
+		task.wait(0.1)
+	end
+	return {}
+end
+
+if canSave then
+	pcall(function()
+		if makefolder and not (isfolder and isfolder(FOLDER)) then makefolder(FOLDER) end
+	end)
+	pcall(function()
+		local old = isfile(LOG_FILE) and readfile(LOG_FILE) or ""
+		if old == "" or #old > LOG_MAX_SIZE then
+			local tail = old:sub(-math.floor(LOG_MAX_SIZE / 2))
+			writefile(LOG_FILE, tail:sub((tail:find("\n", 1, true) or 0) + 1))
+		end
+	end)
+	local saved = readConfig()
+	for key, default in pairs(config) do
+		if type(saved[key]) == type(default) then config[key] = saved[key] end
+	end
+end
+config.speed = math.clamp(math.floor(config.speed + 0.5), MIN_SPEED, MAX_SPEED)
+
+local stored = table.clone(config)
+if canSave and readConfig().defaultSpeed ~= DEFAULT_SPEED then
+	config.speed, config.defaultSpeed = DEFAULT_SPEED, DEFAULT_SPEED
+end
+
+if canSave and readConfig().layout ~= 2 then
+	config.x, config.y, config.layout = -1, -1, 2
+end
+
+if canSave then
+	local saved = readConfig()
+	if saved.style ~= 2 then
+		config.winter, config.style = false, 2
+		if saved.bgColor == "18181c" then config.bgColor = "2a2a2c" end
+	end
+end
+
+if canSave and readConfig().bgColor == "2e2e33" then
+	config.bgColor = "2a2a2c"
+end
+
+local function writeConfig()
+	local merged, changed = readConfig(), false
+	for key, value in pairs(config) do
+		if value ~= stored[key] or type(merged[key]) ~= type(value) then
+			merged[key], stored[key], changed = value, value, true
+		end
+	end
+	if changed then pcall(function() writefile(CONFIG_FILE, HttpService:JSONEncode(merged)) end) end
+end
+
+local function refreshBots()
+	table.clear(OWN_BOTS)
+	table.clear(BOT_RANK)
+	local rank = 0
+	for name in config.accounts:gmatch("[^\n]+") do
+		name = name:match("^%s*(.-)%s*$")
+		if name ~= "" and not BOT_RANK[name:lower()] then
+			rank += 1
+			BOT_RANK[name:lower()], OWN_BOTS[name] = rank, true
+		end
+	end
+end
+refreshBots()
+
+local saveQueued = false
+local function save()
+	if saveQueued then return end
+	saveQueued = true
+	task.delay(0.2, function()
+		saveQueued = false
+		if canSave then writeConfig() end
+	end)
+end
+
+local function log(kind, text)
+	print("[MENU] " .. kind .. " | " .. text)
+	if canSave then
+		pcall(appendfile, LOG_FILE, ("%s | %s | %s\n"):format(os.date("%Y-%m-%d %H:%M:%S"), kind, text))
+	end
+end
+
+local bagNow, bagMax, isBagFull = 0, nil, false
+
+local function getRoot()
+	local char = LocalPlayer.Character
+	return char and char:FindFirstChild("HumanoidRootPart"), char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function isPlaying(plr)
+	return plr:GetAttribute("Alive") == true
+end
+
+local function isInRound()
+	return isPlaying(LocalPlayer)
+end
+
+local function isAnyonePlaying()
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if isPlaying(plr) then return true end
+	end
+	return false
+end
+
+local function emptyBag()
+	bagNow, isBagFull = 0, false
+end
+
+connect(LocalPlayer:GetAttributeChangedSignal("Alive"), function()
+	if isInRound() then emptyBag() end
+end)
+
+task.spawn(function()
+	local remotes = ReplicatedStorage:WaitForChild("Remotes", 30)
+	local gameplay = remotes and remotes:WaitForChild("Gameplay", 30)
+	local coinCollected = gameplay and gameplay:WaitForChild("CoinCollected", 10)
+	local roundStart = gameplay and gameplay:WaitForChild("RoundStart", 10)
+	if not coinCollected or not roundStart or not running then
+		log("СОБЫТИЯ", "CoinCollected или RoundStart не найдены: полный мешок не замечу")
+		return
+	end
+	connect(roundStart.OnClientEvent, emptyBag)
+	connect(coinCollected.OnClientEvent, function(_, current, max)
+		bagNow, bagMax = tonumber(current) or bagNow, tonumber(max) or bagMax
+		if bagMax and bagNow >= bagMax and not isBagFull then
+			isBagFull = true
+			log("МЕШОК", ("полный: %d/%d"):format(bagNow, bagMax))
+		end
+	end)
+end)
+
+local muted = {}
+local function mute(part)
+	if part.CanCollide then
+		muted[part] = true
+		part.CanCollide = false
+	end
+end
+
+local function unmute(check)
+	for part in pairs(muted) do
+		if check(part) then
+			muted[part] = nil
+			part.CanCollide = true
+		end
+	end
+end
+
+local function isMine(part)
+	return LocalPlayer.Character ~= nil and part:IsDescendantOf(LocalPlayer.Character)
+end
+
+local myParts, otherParts = {}, {}
+
+local container, coins = nil, {}
+local coinsSeen, roundOn = false, false
+
+local function refreshParts()
+	myParts, otherParts = {}, {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		local char = plr.Character
+		if char then
+			local list = plr == LocalPlayer and myParts or otherParts
+			for _, part in ipairs(char:GetDescendants()) do
+				if part:IsA("BasePart") then table.insert(list, part) end
+			end
+		end
+	end
+	for part in pairs(muted) do
+		if not part:IsDescendantOf(workspace) then muted[part] = nil end
+	end
+end
+
+local tracks = {}
+
+local function updateTrack(plr, now)
+	local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+	local track = tracks[plr]
+	if not track then
+		track = { samples = {}, lags = {} }
+		tracks[plr] = track
+	end
+	track.course = nil
+	if not root or not isPlaying(plr) then
+		track.samples, track.spot = {}, nil
+		return
+	end
+	if not track.spot or (root.Position - track.spot).Magnitude > 0.5 then track.spot, track.spotAt = root.Position, now end
+
+	local samples = track.samples
+	table.insert(samples, { t = now, pos = root.Position })
+	while now - samples[1].t > COURSE_WINDOW do table.remove(samples, 1) end
+	local first, middle, last = samples[1], samples[math.ceil(#samples / 2)], samples[#samples]
+	if #samples < 4 or last.t - first.t < COURSE_WINDOW * 0.6 then return end
+
+	local path = 0
+	for i = 2, #samples do path += (samples[i].pos - samples[i - 1].pos).Magnitude end
+	local delta = last.pos - first.pos
+	local speed = delta.Magnitude / (last.t - first.t)
+	if speed < 8 or speed > 90 or delta.Magnitude < path * 0.97 then return end
+
+	local climbBefore = (middle.pos.Y - first.pos.Y) / (middle.t - first.t)
+	local climbAfter = (last.pos.Y - middle.pos.Y) / (last.t - middle.t)
+	track.course = { from = first.pos, pos = last.pos, dir = delta.Unit, speed = speed,
+		steady = math.abs(climbAfter - climbBefore) < 10 }
+end
+
+local function noteTaken(now)
+	local root = isInRound() and getRoot()
+	for i = #coins, 1, -1 do
+		local coin = coins[i]
+		if coin:GetAttribute("Collected") then
+			table.remove(coins, i)
+			local taker, distance = nil, 16
+			if not root or (root.Position - coin.Position).Magnitude > 8 then
+				for _, track in pairs(tracks) do
+					local last = track.samples[#track.samples]
+					local away = last and (last.pos - coin.Position).Magnitude or math.huge
+					if away < distance then taker, distance = track, away end
+				end
+			end
+			if taker then taker.taken = { pos = coin.Position, at = now } end
+		end
+	end
+	for _, track in pairs(tracks) do
+		local taken, last = track.taken, track.samples[#track.samples]
+		if taken and last and not taken.measured then
+			local arrived = (last.pos - taken.pos).Magnitude <= COIN_TOUCH
+			taken.measured = arrived or now - taken.at > 0.8
+			if arrived then
+				table.insert(track.lags, now - taken.at)
+				if #track.lags > 9 then table.remove(track.lags, 1) end
+			end
+		end
+	end
+end
+
+local function viewLag(track)
+	if #track.lags < 3 then return 0 end
+	local sorted = table.clone(track.lags)
+	table.sort(sorted)
+	return sorted[math.ceil(#sorted / 2)]
+end
+
+local function coinOnCourse(course, miss)
+	local aim, aimDistance
+	for _, coin in ipairs(course and coins or {}) do
+		local way = coin.Position + LIFT - course.pos
+		local along = way:Dot(course.dir)
+		if along > 0 and (not aimDistance or along < aimDistance)
+			and (way - course.dir * along).Magnitude <= (miss or AIM_MISS) then
+			aim, aimDistance = coin, along
+		end
+	end
+	return aim, aimDistance
+end
+
+local function findClaims()
+	local claims = {}
+	for plr, track in pairs(tracks) do
+		local course = track.course
+		local aim, aimDistance = coinOnCourse(course)
+		if aim then
+			if not claims[aim] or aimDistance < claims[aim].distance then
+				claims[aim] = { name = plr.Name, distance = aimDistance, time = aimDistance / course.speed }
+			end
+		end
+	end
+	return claims
+end
+
+local flyPos
+local heading
+local facing = CFrame.new()
+local runTrack, runOwner, runSpeed
+local hold
+local target, yielded
+local skipUntil, misses = {}, {}
+local fights = 0
+local nextThink, nextSearch, nextRefresh = 0, 0, 0
+
+local function refreshCoins(now)
+	if container and not container:IsDescendantOf(workspace) then container = nil end
+	if not container and now >= nextSearch and isAnyonePlaying() then
+		nextSearch = now + 1
+		container = workspace:FindFirstChild("CoinContainer", true)
+		skipUntil, misses, coinsSeen = {}, {}, false
+	end
+	coins = {}
+	for _, coin in ipairs(container and container:GetChildren() or {}) do
+		if coin:IsA("BasePart") and not coin:GetAttribute("Collected") then table.insert(coins, coin) end
+	end
+	coinsSeen = container ~= nil and (coinsSeen or #coins > 0)
+	roundOn = coinsSeen and isAnyonePlaying()
+end
+
+local function flightTo(coin, from)
+	local way = coin.Position + LIFT - from
+	local distance = way.Magnitude
+	if not heading or distance < 0.1 then return distance end
+	local turn = math.acos(math.clamp(way:Dot(heading) / distance, -1, 1))
+	return distance + turn * config.speed / TURN_SPEED
+end
+
+local function chooseTarget(from, now, claims)
+	local free = {}
+	local taken, takenDistance, rival
+	for _, coin in ipairs(coins) do
+		if (skipUntil[coin] or 0) <= now then
+			local distance = flightTo(coin, from)
+			local claim = claims[coin]
+			if not claim or (claim.distance > distance and claim.time > distance / config.speed) then
+				table.insert(free, { coin = coin, distance = distance })
+			elseif not takenDistance or distance < takenDistance then
+				taken, takenDistance, rival = coin, distance, claim.name
+			end
+		end
+	end
+	table.sort(free, function(a, b) return a.distance < b.distance end)
+	yielded = free[1] and takenDistance and takenDistance < free[1].distance and rival or nil
+
+	local best, bestCost, currentCost
+	for i = 1, math.min(#free, 12) do
+		local coin, nearest = free[i].coin, math.huge
+		for _, other in ipairs(free) do
+			if other.coin ~= coin then nearest = math.min(nearest, (other.coin.Position - coin.Position).Magnitude) end
+		end
+		local cost = free[i].distance + (nearest < math.huge and LOOK_AHEAD * nearest or 0)
+		if not bestCost or cost < bestCost then best, bestCost = coin, cost end
+		if coin == target then currentCost = cost end
+	end
+	if currentCost and currentCost < bestCost + 4 then return target end
+	return best or taken
+end
+
+local function think(now, root)
+	nextThink = now + 0.1
+	refreshCoins(now)
+	local claims = findClaims()
+	target = root and chooseTarget(flyPos or root.Position, now, claims) or nil
+end
+
+local function run(humanoid)
+	if runOwner ~= humanoid then
+		runOwner, runTrack, runSpeed = humanoid, nil, nil
+		local animate = humanoid.Parent and humanoid.Parent:FindFirstChild("Animate")
+		local folder = animate and animate:FindFirstChild("run")
+		local animation = folder and folder:FindFirstChildOfClass("Animation")
+		local animator = humanoid:FindFirstChildOfClass("Animator")
+		if animation and animator then
+			local ok, loaded = pcall(function() return animator:LoadAnimation(animation) end)
+			if ok then
+				runTrack = loaded
+				runTrack.Looped = true
+				runTrack.Priority = Enum.AnimationPriority.Action
+			end
+		end
+	end
+	if not runTrack then return end
+	if not runTrack.IsPlaying then
+		runTrack:Play(0.2)
+		runSpeed = nil
+	end
+	if runSpeed ~= config.speed then
+		runSpeed = config.speed
+		runTrack:AdjustSpeed(runSpeed / 16)
+	end
+end
+
+local function stopRunning()
+	if runTrack and runTrack.IsPlaying then runTrack:Stop(0.2) end
+end
+
+local function stopFlying()
+	stopRunning()
+	if hold then
+		hold:Destroy()
+		hold = nil
+	end
+	if flyPos then
+		flyPos, heading, target, yielded, fights = nil, nil, nil, nil, 0
+		unmute(isMine)
+	end
+end
+
+local function pin(root)
+	if not hold or hold.Parent ~= root then
+		if hold then hold:Destroy() end
+		hold = Instance.new("BodyVelocity")
+		hold.MaxForce = Vector3.one * math.huge
+		hold.Velocity = Vector3.zero
+		hold.Parent = root
+	end
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+	root.CFrame = facing + flyPos
+end
+
+local function fly(root, humanoid, now, dt)
+	dt = math.min(dt, 0.2)
+	local offset = flyPos and (root.Position - flyPos).Magnitude or 0
+	if not flyPos or offset > 40 then
+		flyPos, heading = root.Position, nil
+		facing = root.CFrame.Rotation
+	end
+	fights = offset > 3 and math.min(fights + 1, 200) or math.max(fights - 1, 0)
+
+	if target and (not target.Parent or target:GetAttribute("Collected")) then think(now, root) end
+	if target and (target.Position + LIFT - flyPos).Magnitude <= math.max(REACH, config.speed * dt) then
+		misses[target] = (misses[target] or 0) + 1
+		skipUntil[target] = now + 1 + 3 * (misses[target] - 1)
+		think(now, root)
+	end
+	if target then
+		local way = target.Position + LIFT - flyPos
+		local distance = way.Magnitude
+		local wanted = distance > 0.01 and way.Unit or heading or Vector3.xAxis
+		heading = heading or wanted
+		local angle = math.acos(math.clamp(heading:Dot(wanted), -1, 1))
+		local needed = 2.2 * config.speed * math.sin(angle) / math.max(distance, 0.5)
+		if needed <= MAX_TURN then
+			local turn = math.max(TURN_SPEED, needed) * dt
+			if angle <= turn then
+				heading = wanted
+			else
+				local axis = heading:Cross(wanted)
+				if axis.Magnitude < 0.01 then axis = Vector3.yAxis end
+				heading = (CFrame.fromAxisAngle(axis.Unit, turn) * heading).Unit
+			end
+		elseif angle > math.pi / 2 or distance * math.sin(angle) > REACH then
+			skipUntil[target] = now + 0.6
+			think(now, root)
+		end
+		flyPos += heading * config.speed * dt
+		run(humanoid)
+	else
+		heading = nil
+		stopRunning()
+	end
+	local flat = heading and Vector3.new(heading.X, 0, heading.Z)
+	if flat and flat.Magnitude > 0.2 then
+		local goal = CFrame.lookAt(Vector3.zero, flat)
+		local gap = math.acos(math.clamp(facing.LookVector:Dot(goal.LookVector), -1, 1))
+		local part = 1 - math.exp(-LOOK_SPEED * dt)
+		facing = facing:Lerp(goal, gap > 0.001 and math.min(part, MAX_LOOK * dt / gap) or part)
+	end
+
+	pin(root)
+end
+
+local parkAt
+local function park(root, humanoid, dt)
+	if not flyPos then flyPos, facing = root.Position, root.CFrame.Rotation end
+	local way, step = parkAt - flyPos, config.speed * math.min(dt, 0.2)
+	if way.Magnitude > step then
+		flyPos += way.Unit * step
+		run(humanoid)
+	else
+		flyPos = parkAt
+		stopRunning()
+	end
+	pin(root)
+end
+
+local safeFrame, tiltLoggedAt
+
+local function guard(root, now)
+	local velocity, spin = root.AssemblyLinearVelocity, root.AssemblyAngularVelocity
+	local flat = Vector3.new(velocity.X, 0, velocity.Z).Magnitude
+	if flat <= MAX_FLAT_SPEED and velocity.Y <= MAX_UP_SPEED and spin.Magnitude <= MAX_SPIN then
+		safeFrame = root.CFrame
+		return
+	end
+	for _, part in ipairs(myParts) do
+		part.AssemblyLinearVelocity = Vector3.zero
+		part.AssemblyAngularVelocity = Vector3.zero
+	end
+	if safeFrame then root.CFrame = safeFrame end
+	if not tiltLoggedAt or now - tiltLoggedAt > 10 then
+		tiltLoggedAt = now
+		log("ANTIFLING", "персонажа толкнули, вернул на место")
+	end
+end
+
+connect(RunService.Stepped, function()
+	if (config.autoFarm and config.antiTilt) then
+		for _, part in ipairs(otherParts) do mute(part) end
+	end
+	if flyPos then
+		for _, part in ipairs(myParts) do mute(part) end
+	end
+end)
+
+connect(RunService.Heartbeat, function(dt)
+	local now = os.clock()
+	if now >= nextRefresh then
+		nextRefresh = now + 1
+		refreshParts()
+	end
+	local busy = config.autoFarm
+	roundOn = roundOn and busy
+	if roundOn then
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer then updateTrack(plr, now) end
+		end
+		noteTaken(now)
+	end
+
+	local root, humanoid = getRoot()
+	local alive = root ~= nil and humanoid ~= nil and humanoid.Health > 0
+	local farming = config.autoFarm and roundOn and alive and not isBagFull and isInRound()
+	if busy and now >= nextThink then think(now, farming and root or nil) end
+
+	if farming and (target or flyPos) then
+		fly(root, humanoid, now, dt)
+	elseif parkAt and alive and isInRound() then
+		park(root, humanoid, dt)
+	else
+		stopFlying()
+	end
+	if (config.autoFarm and config.antiTilt) and alive then
+		guard(root, now)
+	else
+		safeFrame = nil
+	end
+end)
+
+connect(Players.PlayerRemoving, function(plr)
+	tracks[plr] = nil
+end)
+
+local endStatus
+
+local function findMurderer()
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer and plr:GetAttribute("Role") == "Murderer" and isPlaying(plr) then
+			return plr
+		end
+	end
+	return nil
+end
+
+local function countAlive()
+	local count = 0
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if isPlaying(plr) then
+			local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
+			if not hum or hum.Health > 0 then
+				count += 1
+			end
+		end
+	end
+	return count
+end
+
+local function findGun()
+	for _, place in pairs({ LocalPlayer.Character, LocalPlayer:FindFirstChild("Backpack") }) do
+		if place then
+			local gun = place:FindFirstChild("Gun")
+			if gun and gun:FindFirstChild("Shoot") then return gun end
+		end
+	end
+	return nil
+end
+
+local function hasKnife()
+	for _, place in pairs({ LocalPlayer.Character, LocalPlayer:FindFirstChild("Backpack") }) do
+		if place and place:FindFirstChild("Knife") then return true end
+	end
+	return false
+end
+
+local function isMapLoaded()
+	if container and container:IsDescendantOf(workspace) then return true end
+	for _, map in ipairs(workspace:GetChildren()) do
+		if map:IsA("Model") and map.Name ~= "Lobby" and map:FindFirstChild("Spawns") then return true end
+	end
+	return false
+end
+
+local function isBagHidden()
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	local mainGui = playerGui and playerGui:FindFirstChild("MainGUI")
+	local gameGui = mainGui and mainGui:FindFirstChild("Game")
+	local bags = gameGui and gameGui:FindFirstChild("CoinBags")
+	if not bags or not gameGui.Visible then return false end
+	if not bags.Visible then return true end
+	local box = bags:FindFirstChild("Container")
+	if not box then return false end
+	for _, item in ipairs(box:GetChildren()) do
+		if item:IsA("GuiObject") and item.Visible then return false end
+	end
+	return true
+end
+
+local function isCollecting(plr)
+	local taken = tracks[plr] and tracks[plr].taken
+	return taken ~= nil and os.clock() - taken.at < COIN_IDLE
+end
+
+local function findOwnFarmer(shooting)
+	local farmer, others = nil, 0
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer and isPlaying(plr) then
+			others += 1
+			if OWN_BOTS[plr.Name] and isCollecting(plr) then farmer = plr end
+		end
+	end
+	return (shooting or others == 1 or LocalPlayer:GetAttribute("Role") == "Murderer") and farmer or nil
+end
+
+local bulletPath = RaycastParams.new()
+bulletPath.FilterType = Enum.RaycastFilterType.Exclude
+
+local function findOrigin(center, dir, distances, past)
+	for _, distance in ipairs(distances) do
+		local from = center + dir * distance
+		if not workspace:Raycast(from, -dir * (distance + past), bulletPath) then return from end
+	end
+	return nil
+end
+
+local function findSignalShot(murderer)
+	local track = tracks[murderer]
+	local taken, samples = track and track.taken, track and track.samples or {}
+	local last = samples[#samples]
+	if not taken or not last or os.clock() - taken.at > 0.08 then return nil end
+	local start = #samples
+	while start > 1 and last.t - samples[start].t < 0.2 do start -= 1 end
+	local aim = taken.pos + LIFT
+	local move, way = last.pos - samples[start].pos, aim - last.pos
+	if move.Magnitude < 0.8 or way.Magnitude < 2 or move:Angle(way) > SIGNAL_BEND then return nil end
+	bulletPath.FilterDescendantsInstances = { murderer.Character }
+	local from = findOrigin(aim, way.Unit, { 4, 2.5 }, 5) or findOrigin(aim, -way.Unit, { 8, 6 }, 1)
+	return from, aim
+end
+
+local function findShot(murderer, lead, picky, onlyStill)
+	local track, root = tracks[murderer], murderer.Character and murderer.Character:FindFirstChild("HumanoidRootPart")
+	if not track or not root or not track.spot then return nil end
+	bulletPath.FilterDescendantsInstances = { murderer.Character }
+
+	local samples, now = track.samples, os.clock()
+	if now - track.spotAt >= SHOT_STILL then
+		local look, side = root.CFrame.LookVector, root.CFrame.RightVector
+		for _, dir in ipairs({ look, -look, Vector3.yAxis, side, -side }) do
+			local from = findOrigin(root.Position, dir, { 4, 2.5 }, 0)
+			if from then return from, root.Position end
+		end
+		return nil
+	end
+	if onlyStill then return nil end
+
+	local last = samples[#samples]
+	local start = #samples
+	while start > 1 and last.t - samples[start - 1].t <= SHOT_WINDOW do start -= 1 end
+	if #samples - start < 3 then return nil end
+	local first, middle = samples[start], samples[math.floor((start + #samples) / 2)]
+	local path = 0
+	for i = start + 1, #samples do path += (samples[i].pos - samples[i - 1].pos).Magnitude end
+	local delta, before, after = last.pos - first.pos, middle.pos - first.pos, last.pos - middle.pos
+	local speed = delta.Magnitude / (last.t - first.t)
+	if speed < 8 or speed > 90 or delta.Magnitude < path * 0.985 or before:Angle(after) > SHOT_BEND then return nil end
+
+	local dir, ahead = delta.Unit, speed * lead
+	local _, distance = coinOnCourse({ pos = last.pos, dir = dir }, AIM_MISS / 2)
+	if distance and (distance > SHOT_COIN_FAR or distance - ahead < SHOT_CLEAR) then distance = nil end
+	if not distance and picky then return nil end
+	local free = distance and math.min(distance - ahead - 1, 8) or 8
+	local center = last.pos + dir * ahead
+	local from = findOrigin(center, dir, { free, 4 }, 3)
+	if from then return from, center end
+	from = findOrigin(center, -dir, { 6, 4 }, 3)
+	return from, center
+end
+
+local HEAD = Vector3.new(0, 1.5, 0)
+local SIDES = { Vector3.yAxis }
+for angle = 0, 315, 45 do
+	local flat = Vector3.new(math.cos(math.rad(angle)), 0, math.sin(math.rad(angle)))
+	table.insert(SIDES, flat)
+	table.insert(SIDES, (flat + Vector3.yAxis).Unit)
+end
+
+local function findSpot(from, closer)
+	local probe = Instance.new("Part")
+	probe.Shape, probe.Size = Enum.PartType.Ball, Vector3.one * SPOT_ROOM * 2
+	probe.Anchored, probe.CanCollide, probe.CanQuery, probe.CanTouch, probe.Transparency = true, false, false, false, 1
+	probe.Parent = workspace
+	local params = OverlapParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { LocalPlayer.Character, probe }
+	params.MaxParts = 1
+	local function isRoomy(pos)
+		probe.Position = pos + HEAD
+		return #workspace:GetPartsInPart(probe, params) == 0
+	end
+	local spot = closer == 0 and isRoomy(from) and from or nil
+	for distance = math.max(closer, 3), SPOT_FAR, 3 do
+		if spot then break end
+		for _, side in ipairs(SIDES) do
+			if isRoomy(from + side * distance) then
+				spot = from + side * distance
+				break
+			end
+		end
+	end
+	probe:Destroy()
+	return spot
+end
+
+local bullet
+task.spawn(function()
+	local services = ReplicatedStorage:WaitForChild("ClientServices", 30)
+	local weapons = services and services:WaitForChild("WeaponService", 10)
+	local fired = weapons and weapons:WaitForChild("GunFired", 10)
+	if not fired or not running then return end
+	connect(fired.OnClientEvent, function(handle, _, stop, part)
+		local mine = LocalPlayer.Character and typeof(handle) == "Instance" and handle:IsDescendantOf(LocalPlayer.Character)
+		if not mine then return end
+		local root = getRoot()
+		stop = typeof(stop) == "CFrame" and stop.Position or stop
+		bullet = { at = os.clock(), hit = typeof(part) == "Instance" and part:GetFullName() or "никуда",
+			stuck = root ~= nil and typeof(stop) == "Vector3" and (stop - root.Position - HEAD).Magnitude < SPOT_ROOM }
+	end)
+end)
+
+local shotPath
+local stuckNear = 0
+
+local function shootMurderer(gun, humanoid, murderer)
+	if gun.Parent ~= humanoid.Parent then humanoid:EquipTool(gun) end
+	local started, arrivedAt = os.clock(), nil
+	parkAt = findSpot(flyPos or humanoid.Parent:GetPivot().Position, stuckNear) or flyPos
+	while running and (config.autoFarm and config.autoEnd) and isInRound() and humanoid.Health > 0 and gun.Parent and isPlaying(murderer) do
+		if countAlive() <= 2 then
+			return false
+		end
+		local waited = os.clock() - started
+		if waited > SHOT_PATIENCE then
+			log("AUTOEND", ("%s не даёт прицелиться уже %d с"):format(murderer.Name, waited))
+			return false
+		end
+		if not arrivedAt and (not parkAt or flyPos == parkAt) then arrivedAt = os.clock() end
+		local from, to
+		local path = shotPath or LocalPlayer:GetNetworkPing() + SHOT_LAG
+		local track = tracks[murderer]
+		local lag, how = track and viewLag(track) or 0, "по монете"
+		if arrivedAt and os.clock() - arrivedAt >= SPOT_WAIT then
+			local farming = isCollecting(murderer)
+			local quick, picky = path <= SIGNAL_PATH, farming and waited < SHOT_PICKY
+			if quick then from, to = findSignalShot(murderer) end
+			if not from then
+				how = picky and "по курсу" or farming and "наугад, верного момента не было" or "по курсу, монет он не берёт"
+				from, to = findShot(murderer, path + lag, picky, quick and picky and lag > LAG_BAD)
+			end
+		end
+		if from then
+			bullet = nil
+			local firedAt = os.clock()
+			gun.Shoot:FireServer(CFrame.new(from), CFrame.new(to))
+			log("AUTOEND", ("стреляю в мардера %s %s, целился %.1f с, пинг %d мс, картинка отстаёт на %.2f с"):format(
+				murderer.Name, how, waited, LocalPlayer:GetNetworkPing() * 1000, lag))
+			while running and os.clock() - firedAt < SHOT_PAUSE and isPlaying(murderer) and isInRound() and countAlive() > 2 do
+				task.wait()
+			end
+			if bullet then shotPath = math.clamp(bullet.at - firedAt, 0.05, 0.6) end
+			stuckNear = bullet and bullet.stuck and 6 or 0
+			log("AUTOEND", not isPlaying(murderer) and ("итог: мардер выбыл через %.1f с"):format(os.clock() - firedAt)
+				or countAlive() <= 2 and "итог: в раунде остались вдвоём, прерываю ожидание"
+				or "итог: мимо, " .. (bullet and "пуля попала в " .. bullet.hit .. (bullet.stuck and " рядом со мной" or "")
+					or "сервер не принял выстрел"))
+			return countAlive() > 2
+		end
+		task.wait()
+	end
+	return true
+end
+
+task.spawn(function()
+	local map, shots, resetAt, pvpSince, fullSince = nil, 0, nil, nil, nil
+
+	local function reset(humanoid, reason)
+		if resetAt and os.clock() - resetAt < 3 then return end
+		resetAt = os.clock()
+		log("AUTOEND", reason .. ", ресетаю персонажа")
+		humanoid.Health = 0
+	end
+
+	while running do
+		task.wait(0.1)
+		if map ~= container then
+			map, shots, fullSince, endStatus = container, 0, nil, nil
+		end
+		if not (config.autoFarm and config.autoEnd) then
+			pvpSince, endStatus = nil, nil
+			continue
+		end
+
+		parkAt = nil
+		local root, humanoid = getRoot()
+		local living = humanoid ~= nil and humanoid.Health > 0
+
+		local pvp = living and isInRound() and hasKnife() and isBagHidden() and isMapLoaded()
+		pvpSince = pvp and (pvpSince or os.clock()) or nil
+		if pvpSince and os.clock() - pvpSince >= PVP_WAIT then
+			endStatus = "PvP раунд, ресет"
+			reset(humanoid, "PvP раунд: нож есть, мешка нет")
+			continue
+		end
+
+		if not roundOn then
+			endStatus = nil
+			continue
+		end
+
+		local murderer = findMurderer()
+		if isInRound() then
+			endStatus = nil
+			if not isBagFull or not living then
+				fullSince = nil
+				continue
+			end
+			fullSince = fullSince or os.clock()
+			local aliveCount = countAlive()
+			local gun = aliveCount > 2 and murderer and shots < SHOT_TRIES and not OWN_BOTS[murderer.Name] and findGun()
+			local farmer = findOwnFarmer(gun and true or false)
+			if farmer and os.clock() - fullSince < OWN_WAIT then
+				endStatus = "жду, пока дособирает " .. farmer.Name
+			elseif gun then
+				endStatus = "стреляю в " .. murderer.Name
+				shots = shootMurderer(gun, humanoid, murderer) and shots + 1 or SHOT_TRIES
+			else
+				endStatus = "мешок полный, ресет"
+				reset(humanoid, aliveCount <= 2 and "мешок полный, в раунде только двое" or "мешок полный")
+			end
+		elseif root and living then
+			if murderer and OWN_BOTS[murderer.Name] then
+				endStatus = "мардер — мой бот, не трогаю"
+			else
+				endStatus = "жду конца раунда"
+			end
+		end
+	end
+end)
+
+local function startOptimization()
+	local SETTINGS = {
+		ConsoleLogs = false,
+		Ignore = {},
+
+		Players = {
+			["Ignore Me"] = true,
+			["Ignore Others"] = true,
+			["Ignore Tools"] = true,
+		},
+		Meshes = { NoMesh = false, NoTexture = false, Destroy = false },
+		Images = { Invisible = true, Destroy = false },
+		Explosions = { Smaller = true, Invisible = false, Destroy = false },
+		Particles = { Invisible = true, Destroy = false },
+		TextLabels = { LowerQuality = false, Invisible = false, Destroy = false },
+		MeshParts = { LowerQuality = true, Invisible = false, NoTexture = false, NoMesh = false, Destroy = false },
+		Other = {
+			["FPS Cap"] = 25,
+			["No Camera Effects"] = true,
+			["No Clothes"] = true,
+			["Low Water Graphics"] = true,
+			["No Shadows"] = true,
+			["Low Rendering"] = true,
+			["Low Quality Parts"] = true,
+			["Reset Materials"] = true,
+			ClearNilInstances = false,
+		},
+	}
+
+	local BATCH_SIZE = 500
+	local GLOBAL_INTERVAL = 60
+
+	local env = (getgenv and getgenv()) or _G
+	if env.__FPSBoosterStop then
+		pcall(env.__FPSBoosterStop)
+	end
+
+	local running = true
+	local connections = {}
+	env.__FPSBoosterStop = function()
+		running = false
+		for _, connection in ipairs(connections) do
+			connection:Disconnect()
+		end
+	end
+
+	local Players = game:GetService("Players")
+	local Lighting = game:GetService("Lighting")
+	local MaterialService = game:GetService("MaterialService")
+	local ME = Players.LocalPlayer
+
+	local EFFECTS = { ParticleEmitter = true, Trail = true, Smoke = true, Fire = true, Sparkles = true }
+
+	local function log(text)
+		if SETTINGS.ConsoleLogs then
+			print("[FPS Booster] " .. text)
+		end
+	end
+
+	local function isIgnored(inst)
+		if inst:IsDescendantOf(Players) then return true end
+
+		local rules = SETTINGS.Players
+		if rules["Ignore Tools"] and (inst:IsA("BackpackItem") or inst:FindFirstAncestorWhichIsA("BackpackItem")) then
+			return true
+		end
+
+		for _, player in ipairs(Players:GetPlayers()) do
+			local skip = rules["Ignore Others"]
+			if player == ME then
+				skip = rules["Ignore Me"]
+			end
+			if skip and player.Character and inst:IsDescendantOf(player.Character) then
+				return true
+			end
+		end
+
+		for _, ignored in ipairs(SETTINGS.Ignore) do
+			if inst == ignored or inst:IsDescendantOf(ignored) then return true end
+		end
+		return false
+	end
+
+	local function optimize(inst)
+		if isIgnored(inst) then return end
+
+		if inst:IsA("DataModelMesh") then
+			if SETTINGS.Meshes.Destroy then
+				inst:Destroy()
+			elseif inst:IsA("SpecialMesh") then
+				if SETTINGS.Meshes.NoMesh then inst.MeshId = "" end
+				if SETTINGS.Meshes.NoTexture then inst.TextureId = "" end
+			end
+
+		elseif inst:IsA("FaceInstance") then
+			if SETTINGS.Images.Destroy then
+				inst:Destroy()
+			elseif SETTINGS.Images.Invisible then
+				inst.Transparency = 1
+			end
+
+		elseif inst:IsA("ShirtGraphic") then
+			if SETTINGS.Images.Destroy then
+				inst:Destroy()
+			elseif SETTINGS.Images.Invisible then
+				inst.Graphic = ""
+			end
+
+		elseif EFFECTS[inst.ClassName] then
+			if SETTINGS.Particles.Destroy then
+				inst:Destroy()
+			elseif SETTINGS.Particles.Invisible then
+				inst.Enabled = false
+			end
+
+		elseif inst:IsA("PostEffect") then
+			if SETTINGS.Other["No Camera Effects"] then
+				inst.Enabled = false
+			end
+
+		elseif inst:IsA("Explosion") then
+			if SETTINGS.Explosions.Destroy then
+				inst:Destroy()
+			else
+				if SETTINGS.Explosions.Smaller then
+					inst.BlastPressure = 1
+					inst.BlastRadius = 1
+				end
+				if SETTINGS.Explosions.Invisible then
+					inst.Visible = false
+				end
+			end
+
+		elseif inst:IsA("Clothing") or inst:IsA("SurfaceAppearance") or inst:IsA("BaseWrap") then
+			if SETTINGS.Other["No Clothes"] then
+				inst:Destroy()
+			end
+
+		elseif inst:IsA("TextLabel") then
+			if SETTINGS.TextLabels.Destroy then
+				inst:Destroy()
+			else
+				if SETTINGS.TextLabels.Invisible then
+					inst.Visible = false
+				end
+				if SETTINGS.TextLabels.LowerQuality then
+					inst.Font = Enum.Font.SourceSans
+					inst.TextScaled = false
+					inst.RichText = false
+					inst.TextSize = 14
+				end
+			end
+
+		elseif inst:IsA("MeshPart") then
+			if SETTINGS.MeshParts.Destroy then
+				inst:Destroy()
+			else
+				if SETTINGS.MeshParts.Invisible then
+					inst.Transparency = 1
+				end
+				if SETTINGS.MeshParts.LowerQuality then
+					inst.Material = Enum.Material.Plastic
+					inst.Reflectance = 0
+				end
+				if SETTINGS.MeshParts.NoTexture then inst.TextureID = "" end
+				if SETTINGS.MeshParts.NoMesh then inst.MeshId = "" end
+			end
+
+		elseif inst:IsA("BasePart") then
+			if SETTINGS.Other["Low Quality Parts"] then
+				inst.Material = Enum.Material.Plastic
+				inst.Reflectance = 0
+			end
+		end
+	end
+
+	local function sweep(list)
+		for i, inst in ipairs(list) do
+			if not running then return end
+			pcall(optimize, inst)
+			if i % BATCH_SIZE == 0 then
+				task.wait()
+			end
+		end
+	end
+
+	local warned = {}
+
+	local function try(name, fn)
+		local ok, err = pcall(fn)
+		if not ok and not warned[name] then
+			warned[name] = true
+			warn("[FPS Booster] '" .. name .. "' is not available here, skipped: " .. tostring(err))
+		end
+	end
+
+	local function applyGlobalSettings()
+		local other = SETTINGS.Other
+
+		local cap = other["FPS Cap"]
+		if setfpscap and cap and cap > 0 then
+			try("FPS Cap", function()
+				setfpscap(cap)
+			end)
+		end
+
+		if other["No Shadows"] then
+			try("No Shadows", function()
+				Lighting.GlobalShadows = false
+				Lighting.FogEnd = 9e9
+				Lighting.ShadowSoftness = 0
+			end)
+			if sethiddenproperty then
+				try("Lighting Technology", function()
+					sethiddenproperty(Lighting, "Technology", Enum.Technology.Voxel)
+				end)
+			end
+		end
+
+		local terrain = workspace:FindFirstChildOfClass("Terrain")
+		if other["Low Water Graphics"] and terrain then
+			try("Low Water Graphics", function()
+				terrain.WaterWaveSize = 0
+				terrain.WaterWaveSpeed = 0
+				terrain.WaterReflectance = 0
+				terrain.WaterTransparency = 0
+			end)
+			if sethiddenproperty then
+				try("Terrain Decoration", function()
+					sethiddenproperty(terrain, "Decoration", false)
+				end)
+			end
+		end
+
+		if other["Low Rendering"] then
+			try("Low Rendering", function()
+				settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+			end)
+			try("MeshPart Detail", function()
+				settings().Rendering.MeshPartDetailLevel = Enum.MeshPartDetailLevel.Level04
+			end)
+		end
+
+		if other["Reset Materials"] then
+			try("Reset Materials", function()
+				for _, material in ipairs(MaterialService:GetChildren()) do
+					material:Destroy()
+				end
+			end)
+			if sethiddenproperty then
+				try("Old Materials", function()
+					sethiddenproperty(MaterialService, "Use2022Materials", false)
+				end)
+			end
+		end
+
+		if other.ClearNilInstances and getnilinstances then
+			for _, inst in ipairs(getnilinstances()) do
+				pcall(function()
+					inst:Destroy()
+				end)
+			end
+		end
+	end
+
+	local queue = {}
+
+	local function onAdded(inst)
+		if inst:IsA("Explosion") then
+			pcall(optimize, inst)
+		else
+			table.insert(queue, inst)
+		end
+	end
+
+	table.insert(connections, workspace.DescendantAdded:Connect(onAdded))
+	table.insert(connections, Lighting.DescendantAdded:Connect(onAdded))
+
+	task.spawn(function()
+		while running do
+			task.wait(1)
+			if #queue > 0 then
+				local batch = queue
+				queue = {}
+				task.wait(1)
+				sweep(batch)
+				log("New objects optimized: " .. #batch)
+			end
+		end
+	end)
+
+	task.spawn(function()
+		while running do
+			applyGlobalSettings()
+			task.wait(GLOBAL_INTERVAL)
+		end
+	end)
+
+	task.spawn(function()
+		sweep(workspace:GetDescendants())
+		sweep(Lighting:GetDescendants())
+		log("Loaded, first sweep finished")
+	end)
+
+	return env.__FPSBoosterStop
+end
+
+local stopOptimization
+local function setOptimization(enabled, keepCap)
+	if enabled and not stopOptimization then
+		stopOptimization = startOptimization()
+	elseif not enabled and stopOptimization then
+		stopOptimization()
+		stopOptimization = nil
+		if setfpscap and not keepCap then pcall(setfpscap, 60) end
+	end
+end
+
+local function startHop()
+	local Players = game:GetService("Players")
+	local TeleportService = game:GetService("TeleportService")
+	local HttpService = game:GetService("HttpService")
+	local GuiService = game:GetService("GuiService")
+	local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+	local LocalPlayer = Players.LocalPlayer
+	while not LocalPlayer do
+		task.wait(0.1)
+		LocalPlayer = Players.LocalPlayer
+	end
+
+	local env = (getgenv and getgenv()) or _G
+	if env.__HopWatchdogJobId == game.JobId then
+		warn("⚠️ Watchdog is already running on this server, second copy skipped")
+		return
+	end
+	env.__HopWatchdogJobId = game.JobId
+
+	local active = true
+	local hopConnections = {}
+	local function listen(signal, handler)
+		table.insert(hopConnections, signal:Connect(handler))
+	end
+
+	local STARTUP_GRACE = 5
+
+	local BREAK_LIMIT = 100
+	local LOADING_LIMIT = 75
+	local ROUND_EXTRA = 60
+	local NO_FIRST_COIN_LIMIT = 45
+	local ALONE_LIMIT = 15
+	local LEAVE_COINLESS_ROUNDS = false
+
+	local OUT_CONFIRM = 3
+	local NEARLY_OVER = 20
+	local LAST_TWO_WAIT = 20
+	local MAX_PLAYERS_ON_SERVER = 3
+	local POOR_COINS = 40
+	local TARGET_MIN_PLAYERS = 1
+	local TARGET_MAX_PLAYERS = 2
+	local MIN_SERVER_FPS = 45
+	local DEAD_SERVER_TIME = 3600
+	local LIST_SLOT = 20
+	local OLD_LIST_AGE = 60
+
+	local TELEPORT_TIMEOUT = 20
+	local RETRY_DELAY = 5
+	local RETRY_FULL = 1
+	local NO_SERVERS_DELAY = 5
+	local LIST_RETRY = 3
+	local FOREIGN_TELEPORT_WAIT = 20
+
+	local LOG_FOLDER = "hop_logs"
+	local STATUS_EVERY = 30
+	local LOG_MAX_SIZE = 1000000
+
+	local blacklistedPlayers = OWN_BOTS
+
+	local joinedAt = os.clock()
+	local LOG_FILE = LOG_FOLDER .. "/" .. LocalPlayer.Name .. ".log"
+	local STATE_FILE = LOG_FOLDER .. "/state_" .. LocalPlayer.Name .. ".json"
+	local PLACE = game.PlaceId == 142823291 and "" or "_" .. game.PlaceId
+	local SERVERS_FILE = LOG_FOLDER .. "/servers" .. PLACE .. ".json"
+	local PAUSE_FILE = LOG_FOLDER .. "/pause" .. PLACE .. ".json"
+	local CLAIM_FILE = LOG_FOLDER .. "/list_claim.json"
+	local DEAD_FILE = LOG_FOLDER .. "/dead_servers.json"
+	local canLog = writefile ~= nil and appendfile ~= nil and readfile ~= nil and isfile ~= nil
+	local logBuffer = {}
+
+	local function since(t)
+		return math.floor(os.clock() - t)
+	end
+
+	local function ago(t)
+		return t and (since(t) .. " с назад") or "ни разу"
+	end
+
+	local function append(file, text)
+		for _ = 1, 10 do
+			if pcall(appendfile, file, text) then return true end
+			task.wait(0.05 + math.random() * 0.1)
+		end
+		return false
+	end
+
+	local flushing = false
+	local function flushLog()
+		if not canLog then return end
+		while flushing do task.wait(0.05) end
+		if #logBuffer == 0 then return end
+		flushing = true
+		local text = table.concat(logBuffer, "\n")
+		logBuffer = {}
+		if not append(LOG_FILE, text .. "\n") then
+			table.insert(logBuffer, 1, text)
+		end
+		flushing = false
+	end
+
+	local function log(kind, text)
+		local line = ("%s | +%ds | %s | %s"):format(os.date("%Y-%m-%d %H:%M:%S"), since(joinedAt), kind, text)
+		table.insert(logBuffer, line)
+		print("[HOP] " .. kind .. " | " .. text)
+	end
+
+	local function readJson(file)
+		local ok, data = pcall(function()
+			return isfile(file) and HttpService:JSONDecode(readfile(file)) or nil
+		end)
+		return ok and type(data) == "table" and data or nil
+	end
+
+	local function writeJson(file, data)
+		if canLog then
+			pcall(function() writefile(file, HttpService:JSONEncode(data)) end)
+		end
+	end
+
+	if canLog then
+		pcall(function()
+			if makefolder and not (isfolder and isfolder(LOG_FOLDER)) then makefolder(LOG_FOLDER) end
+		end)
+		pcall(function()
+			if not isfile(LOG_FILE) then
+				writefile(LOG_FILE, "")
+				return
+			end
+			local old = readfile(LOG_FILE)
+			if #old > LOG_MAX_SIZE then
+				local tail = old:sub(-math.floor(LOG_MAX_SIZE / 2))
+				writefile(LOG_FILE, tail:sub((tail:find("\n", 1, true) or 0) + 1))
+			end
+		end)
+		task.spawn(function()
+			while active do
+				task.wait(1)
+				flushLog()
+			end
+		end)
+	else
+		warn("⚠️ Executor has no file functions, hop log is written to the console only")
+	end
+
+	local BREAK, LOADING, ROUND = "перерыв", "загрузка карты", "раунд"
+
+	local phase = BREAK
+	local phaseAt = os.clock()
+	local phaseClock = 0
+	local phaseId = 0
+	local roundEndsAt
+	local gameMode = "?"
+	local sawEvents = false
+
+	local board = { text = nil, changedAt = nil, ticks = 0 }
+	local coinsReadyAt
+	local coinsInRound = 0
+	local lastCoinAt
+	local bagKind, bagNow, bagMax
+	local isBagFull = false
+	local playedRounds = 0
+	local playing = false
+	local bags = {}
+
+	local lastLeft
+	local steps, lastPosition = {}, nil
+	local hopping = false
+	local disconnected = false
+
+	local NOT_MAPS = { Lobby = true, EffectLoader = true, ServerStatus = true }
+
+	local function describePlayers()
+		local names = {}
+		for _, plr in ipairs(Players:GetPlayers()) do
+			local mark = ""
+			if plr == LocalPlayer then
+				mark = " (я)"
+			elseif blacklistedPlayers[plr.Name] then
+				mark = " (мой бот)"
+			end
+			table.insert(names, plr.Name .. mark)
+		end
+		return #names, table.concat(names, ", ")
+	end
+
+	local function getGameGui()
+		local pgui = LocalPlayer:FindFirstChild("PlayerGui")
+		local mainGui = pgui and pgui:FindFirstChild("MainGUI")
+		return mainGui and mainGui:FindFirstChild("Game")
+	end
+
+	local function getRoot()
+		local char = LocalPlayer.Character
+		return char and char:FindFirstChild("HumanoidRootPart"), char and char:FindFirstChildOfClass("Humanoid")
+	end
+
+	local function isInRound()
+		local alive = LocalPlayer:GetAttribute("Alive")
+		if alive ~= nil then return alive == true end
+		local gameGui = getGameGui()
+		local waiting = gameGui and gameGui:FindFirstChild("Waiting")
+		return waiting ~= nil and waiting.Visible == false and phase ~= BREAK
+	end
+
+	local function readBoard()
+		local part = workspace:FindFirstChild("RoundTimerPart")
+		local label = part and part:FindFirstChild("Timer", true)
+		return label and label:IsA("TextLabel") and label.Text or nil
+	end
+
+	local function boardSeconds(text)
+		local minutes, seconds = text and text:match("(%d+)m"), text and text:match("(%d+)s")
+		if not minutes and not seconds then return nil end
+		return (tonumber(minutes) or 0) * 60 + (tonumber(seconds) or 0)
+	end
+
+	local function describeBoard()
+		if not board.text then return "табло не найдено" end
+		local ticking = board.changedAt and os.clock() - board.changedAt < 4
+		return (ticking and "табло идёт: " or "табло стоит на ") .. board.text
+	end
+
+	local function findMap()
+		local container = workspace:FindFirstChild("CoinContainer", true)
+		if container then return container.Parent, container end
+		for _, item in ipairs(workspace:GetChildren()) do
+			if item:IsA("Model") and not NOT_MAPS[item.Name] and not Players:FindFirstChild(item.Name)
+				and not item:FindFirstChildOfClass("Humanoid") then
+				return item, nil
+			end
+		end
+		return nil, nil
+	end
+
+	local function countCoins(container)
+		local root = getRoot()
+		local count, nearest = 0, nil
+		for _, coin in ipairs(container and container:GetChildren() or {}) do
+			if coin.Name == "Coin_Server" and coin:IsA("BasePart") then
+				count += 1
+				if root then
+					local distance = (coin.Position - root.Position).Magnitude
+					if not nearest or distance < nearest then nearest = distance end
+				end
+			end
+		end
+		return count, nearest
+	end
+
+	local function describeMap()
+		local map, container = findMap()
+		if not map then return "карта не загружена" end
+		if not container then return "карта " .. map.Name .. ", монет на ней нет" end
+		local count, nearest = countCoins(container)
+		return ("карта %s, монет на ней: %d%s"):format(map.Name, count,
+			nearest and (", до ближайшей " .. math.floor(nearest)) or "")
+	end
+
+	local function describeMe()
+		local root, humanoid = getRoot()
+		if not root then return "моего персонажа нет" end
+		if humanoid and humanoid.Health <= 0 then return "мой персонаж мёртв" end
+		local distance = 0
+		for _, step in ipairs(steps) do distance += step end
+		distance = math.floor(distance)
+		if #steps >= 5 and distance < 5 then
+			return ("персонаж стоит на месте (%d за %d с)"):format(distance, #steps)
+		end
+		return ("персонаж двигается (%d за %d с)"):format(distance, #steps)
+	end
+
+	local function describeRole()
+		return ("роль %s, %s"):format(tostring(LocalPlayer:GetAttribute("Role") or "не выдана"),
+			isInRound() and "в раунде" or "не в раунде")
+	end
+
+	local function describeBag()
+		if not bagNow then return "сумка пустая" end
+		return ("сумка %s/%s %s%s"):format(tostring(bagNow), tostring(bagMax or "?"), tostring(bagKind or ""),
+			isBagFull and " (полная)" or "")
+	end
+
+	local function describeAll()
+		local parts = { ("%s уже %d с"):format(phase, since(phaseAt)), describeBoard(), describeMap(), describeRole() }
+		if phase == ROUND then
+			table.insert(parts, describeBag())
+			table.insert(parts, ("монет собрано %d, последняя %s"):format(coinsInRound, ago(lastCoinAt)))
+		end
+		table.insert(parts, describeMe())
+		if not sawEvents then table.insert(parts, "событий от игры ещё не было") end
+		return table.concat(parts, "; ")
+	end
+
+	local function setPhase(new, source)
+		if phase == new then return end
+		log("ФАЗА", ("%s (%s), прошлая «%s» длилась %d с"):format(new, source, phase, since(phaseAt)))
+		phase, phaseAt, phaseClock = new, os.clock(), 0
+		phaseId += 1
+		board.ticks = 0
+	end
+
+	local function startRound(duration, source)
+		setPhase(ROUND, source)
+		roundEndsAt = os.clock() + duration
+		coinsInRound, lastCoinAt, bagNow, isBagFull = 0, nil, nil, false
+		if coinsReadyAt and os.clock() - coinsReadyAt > 2 then coinsReadyAt = nil end
+		playing = isInRound()
+		if playing then playedRounds += 1 end
+		log("РАУНД", ("начался на %d с, режим %s, игроков %d, %s, %s"):format(duration, gameMode, #Players:GetPlayers(),
+			describeRole(), describeMap()))
+	end
+
+	local function finishRound(source)
+		if phase == ROUND then
+			if playing and coinsReadyAt then table.insert(bags, tonumber(bagNow) or 0) end
+			log("РАУНД", ("закончился: %s; монет собрано %d, %s"):format(source, coinsInRound, describeBag()))
+		end
+		setPhase(BREAK, source)
+		coinsReadyAt, roundEndsAt = nil, nil
+	end
+
+	local function onCoin(kind, current, max)
+		current, max = tonumber(current), tonumber(max)
+		bagKind, bagMax = kind or bagKind, max or bagMax
+		if not current or current == bagNow then return end
+		bagNow = current
+		coinsInRound += 1
+		lastCoinAt = os.clock()
+		if coinsInRound == 1 and coinsReadyAt then
+			log("МОНЕТЫ", ("первая собрана через %d с после появления"):format(since(coinsReadyAt)))
+		end
+		if bagMax and current >= bagMax and not isBagFull then
+			isBagFull = true
+			log("СУМКА", describeBag())
+		end
+	end
+
+	local handlers = {
+		LoadingMap = function(mode)
+			gameMode = tostring(mode or "?")
+			if phase == ROUND then finishRound("началась загрузка следующей карты") end
+			setPhase(LOADING, "LoadingMap, режим " .. gameMode)
+		end,
+		RoleSelect = function(role)
+			log("РОЛЬ", tostring(role))
+		end,
+		RoundStart = function(duration)
+			startRound(math.floor(tonumber(duration) or 180), "RoundStart")
+		end,
+		CoinsStarted = function(bags)
+			coinsReadyAt = os.clock()
+			for kind, info in pairs(type(bags) == "table" and bags or {}) do
+				bagKind = tostring(kind)
+				bagMax = type(info) == "table" and tonumber(info.CollectionLimit) or bagMax
+			end
+			log("МОНЕТЫ", ("появились: %s, лимит %s"):format(tostring(bagKind), tostring(bagMax)))
+		end,
+		CoinCollected = onCoin,
+		VictoryScreen = function(_, _, result)
+			finishRound(tostring(result or "VictoryScreen"))
+		end,
+		RoundEndFade = function()
+			finishRound("RoundEndFade")
+		end,
+		GameOver = function()
+			finishRound("GameOver")
+		end,
+	}
+
+	task.spawn(function()
+		local remotes = ReplicatedStorage:WaitForChild("Remotes", 30)
+		local gameplay = remotes and remotes:WaitForChild("Gameplay", 30)
+		for name, handler in pairs(handlers) do
+			local remote = gameplay and gameplay:WaitForChild(name, 10)
+			if not active then return end
+			if remote then
+				listen(remote.OnClientEvent, function(...)
+					sawEvents = true
+					handler(...)
+				end)
+			else
+				log("СОБЫТИЯ", name .. " не найдено, слежу по табло и карте")
+			end
+		end
+	end)
+
+	local function observe(playerCount)
+		phaseClock = playerCount >= 2 and phaseClock + 1 or 0
+
+		local root = getRoot()
+		if root then
+			if lastPosition then
+				table.insert(steps, (root.Position - lastPosition).Magnitude)
+				if #steps > 25 then table.remove(steps, 1) end
+			end
+			lastPosition = root.Position
+		else
+			lastPosition = nil
+		end
+
+		local text = readBoard()
+		if text ~= board.text then
+			if board.text and text then
+				board.changedAt = os.clock()
+				board.ticks += 1
+			end
+			board.text = text
+			if phase == ROUND then
+				local left = boardSeconds(text)
+				if left then roundEndsAt = os.clock() + left end
+			end
+		end
+
+		if phase ~= ROUND and board.ticks >= 3 and os.clock() - phaseAt > 5 then
+			startRound(boardSeconds(text) or 180, "табло идёт")
+		elseif phase == ROUND and board.ticks >= 1 and os.clock() - board.changedAt > 30 then
+			finishRound("табло стоит 30 с")
+		elseif phase == BREAK and os.clock() - phaseAt > 12 then
+			local map, container = findMap()
+			if map and not container then setPhase(LOADING, "появилась карта " .. map.Name) end
+		end
+
+		if phase == ROUND and not coinsReadyAt and isInRound() then
+			local _, container = findMap()
+			if countCoins(container) > 0 then coinsReadyAt = os.clock() end
+		end
+	end
+
+	local wasInRound = false
+	local function noteMyRound()
+		local inRound = isInRound()
+		if inRound ~= wasInRound then
+			wasInRound = inRound
+			steps = {}
+			if not inRound then
+				log("Я", ("выбыл из раунда: %s, %s"):format(describeBag(), describeBoard()))
+			end
+		end
+		return inRound
+	end
+
+	listen(Players.PlayerAdded, function(plr)
+		log("ИГРОК +", plr.Name .. (blacklistedPlayers[plr.Name] and " (мой бот)" or "") .. ", теперь игроков: " .. #Players:GetPlayers())
+	end)
+
+	listen(Players.PlayerRemoving, function(plr)
+		if plr == LocalPlayer then return end
+		lastLeft = { name = plr.Name, at = os.clock() }
+		log("ИГРОК -", plr.Name .. " вышел")
+	end)
+
+	local function saveHere()
+		writeJson(STATE_FILE, { job = game.JobId, jobAt = os.time() })
+	end
+
+	local function takenServers()
+		local taken = {}
+		if not canLog then return taken end
+		for name in pairs(blacklistedPlayers) do
+			local state = name ~= LocalPlayer.Name and readJson(LOG_FOLDER .. "/state_" .. name .. ".json")
+			if state then
+				if state.job and os.time() - (tonumber(state.jobAt) or 0) < 90 then taken[state.job] = true end
+				if state.target and os.time() - (tonumber(state.targetAt) or 0) < 60 then taken[state.target] = true end
+			end
+		end
+		return taken
+	end
+
+	local function logArrival()
+		local count, names = describePlayers()
+		local how = "вход не через этот скрипт"
+		local last = canLog and readJson(STATE_FILE)
+		local took = last and last.target and os.time() - (tonumber(last.time) or 0)
+		if took and took <= 300 then
+			if last.target == game.JobId then
+				how = ("хоп удался за %d с (причина была: %s); в списке серверов игроков было %s, по факту вместе со мной %d")
+					:format(took, tostring(last.reason), tostring(last.playing), count)
+			else
+				how = ("прыгали на %s, а попали на другой сервер"):format(tostring(last.target))
+			end
+		end
+		saveHere()
+		log("ВХОД", ("сервер %s | %s"):format(game.JobId, how))
+		log("ВХОД", ("игроков %d: %s"):format(count, names))
+	end
+
+	local function logHop(code, reason)
+		local count, names = describePlayers()
+		local details = describeAll()
+		log("ХОП", ("%s: %s"):format(code, reason))
+		log("ХОП", "подробно: " .. details)
+		log("ХОП", ("игроков %d: %s"):format(count, names))
+		log("ХОП", ("на сервере %d с, сыграно раундов %d"):format(since(joinedAt), playedRounds))
+		if canLog then
+			local file = LOG_FOLDER .. "/_hops_" .. os.date("%Y-%m-%d") .. ".csv"
+			local ok, exists = pcall(isfile, file)
+			if ok and not exists then
+				pcall(writefile, file, "время;аккаунт;причина;пояснение;подробно;игроков;кто;пробыл, с;раундов;сумка;сервер\n")
+			end
+			local cells = { os.date("%Y-%m-%d %H:%M:%S"), LocalPlayer.Name, code, reason, details, count, names,
+				since(joinedAt), playedRounds, describeBag(), game.JobId }
+			for i, cell in ipairs(cells) do
+				cells[i] = tostring(cell):gsub("[;\r\n]+", ",")
+			end
+			append(file, table.concat(cells, ";") .. "\n")
+		end
+		flushLog()
+	end
+
+	local teleportFailed = false
+	local teleportFull = false
+	local triedServers = {}
+	local currentTarget
+
+	local function deadServers()
+		local dead = {}
+		for id, at in pairs(canLog and readJson(DEAD_FILE) or {}) do
+			if os.time() - (tonumber(at) or 0) < DEAD_SERVER_TIME then dead[id] = at end
+		end
+		return dead
+	end
+
+	local function markDead(id)
+		local dead = deadServers()
+		dead[id] = os.time()
+		writeJson(DEAD_FILE, dead)
+	end
+
+	listen(TeleportService.TeleportInitFailed, function(player, result, message)
+		if player ~= LocalPlayer then return end
+		if result == Enum.TeleportResult.IsTeleporting then
+			log("ТЕЛЕПОРТ", "предыдущий ещё идёт, жду")
+			return
+		end
+		log("ТЕЛЕПОРТ", "не удался: " .. tostring(result) .. " | " .. tostring(message))
+		if hopping and currentTarget and (result == Enum.TeleportResult.Failure or result == Enum.TeleportResult.Unauthorized) then
+			markDead(currentTarget)
+		end
+		teleportFull = result == Enum.TeleportResult.GameFull
+		teleportFailed = true
+	end)
+
+	local function requestServers()
+		local url = "https://games.roblox.com/v1/games/" .. game.PlaceId
+			.. "/servers/Public?sortOrder=Asc&limit=100"
+		local body
+		local ok, decoded = pcall(function()
+			body = game:HttpGet(url)
+			return HttpService:JSONDecode(body)
+		end)
+		if not ok or type(decoded) ~= "table" or type(decoded.data) ~= "table" then
+			local errorInfo = ok and type(decoded) == "table" and decoded.errors and decoded.errors[1]
+			local text = errorInfo and errorInfo.message or body or decoded
+			if text == "" then text = "пустой ответ, лимит запросов" end
+			return nil, tostring(text):sub(1, 120):gsub("%s+", " ")
+		end
+		local list = {}
+		for _, server in ipairs(decoded.data) do
+			if server.id and tonumber(server.playing) then
+				table.insert(list, { id = server.id, playing = tonumber(server.playing), fps = tonumber(server.fps) })
+			end
+		end
+		writeJson(SERVERS_FILE, { time = os.time(), list = list })
+		return list
+	end
+
+	local function sharedServers(maxAge)
+		local shared = canLog and readJson(SERVERS_FILE)
+		local age = shared and os.time() - (tonumber(shared.time) or 0)
+		if age and age <= maxAge and type(shared.list) == "table" then return shared.list, age end
+		return nil, nil
+	end
+
+	local askedSlot
+	local function claimSlot()
+		local slot = math.floor(os.time() / LIST_SLOT)
+		local claim = canLog and readJson(CLAIM_FILE)
+		if askedSlot == slot or (claim and claim.slot == slot) then return false end
+		askedSlot = slot
+		writeJson(CLAIM_FILE, { slot = slot })
+		return true
+	end
+
+	local function fetchServers(failures)
+		local list, age = sharedServers(os.time() % LIST_SLOT)
+		local source = age and ("общий список, ему " .. age .. " с") or "запрос к Roblox"
+		if not list then
+			local asked, problem = claimSlot(), "его только что запросил другой бот"
+			if asked then list, problem = requestServers() end
+			if not list then
+				list, age = sharedServers(failures >= 3 and 180 or OLD_LIST_AGE)
+				if not list then return nil, problem end
+				source = (asked and "Roblox не ответил, беру общий список, ему " or "общий список, ему ") .. age .. " с"
+			end
+		end
+
+		local taken, dead, good, slow, closed = takenServers(), deadServers(), {}, 0, 0
+		for _, server in ipairs(list) do
+			if server.playing >= TARGET_MIN_PLAYERS and server.playing <= TARGET_MAX_PLAYERS
+				and server.id ~= game.JobId and not triedServers[server.id] and not taken[server.id] then
+				if dead[server.id] then
+					closed += 1
+				elseif server.fps and server.fps < MIN_SERVER_FPS then
+					slow += 1
+				else
+					table.insert(good, server)
+				end
+			end
+		end
+		local preferred = {}
+		for _, server in ipairs(good) do
+			if server.playing == TARGET_MIN_PLAYERS then table.insert(preferred, server) end
+		end
+		log("СЕРВЕРЫ", ("%s: всего %d, подходит %d, из них с %d игроком %d, тормозящих пропущено %d, недоступных %d"):format(source,
+			#list, #good, TARGET_MIN_PLAYERS, #preferred, slow, closed))
+		return #preferred > 0 and preferred or good
+	end
+
+	local function paused()
+		if disconnected or not canLog then return false end
+		local pause = readJson(PAUSE_FILE)
+		return pause ~= nil and os.time() < (tonumber(pause["until"]) or 0)
+	end
+
+	local function hop(code, reason, stillNeeded)
+		if hopping or not active then return end
+		if paused() then return end
+		hopping = true
+		local hopStarted = os.time()
+		local logged, problem = pcall(logHop, code, reason)
+		if not logged then warn("⚠️ Hop log failed: " .. tostring(problem)) end
+
+		local function cancelled()
+			if not active then return true end
+			local stopped = paused()
+			if disconnected or not stopped and (not stillNeeded or stillNeeded()) then return false end
+			log("ХОП ОТМЕНЁН", (stopped and "хопы на паузе" or "причина «" .. code .. "» исчезла") .. ", остаюсь: " .. describeAll())
+			hopping = false
+			return true
+		end
+
+		local function pause(seconds)
+			local waited = 0
+			while waited < seconds do
+				waited += task.wait(1)
+				if cancelled() then return true end
+			end
+			return false
+		end
+
+		task.spawn(function()
+			local attempt, failures = 0, 0
+
+			while active do
+				local candidates, trouble = fetchServers(failures)
+				if candidates == nil then
+					failures += 1
+					log("СЕРВЕРЫ", ("список не получен: %s. Повтор через %d с"):format(tostring(trouble), LIST_RETRY))
+					if pause(LIST_RETRY) then return end
+					continue
+				end
+				failures = 0
+				if #candidates == 0 then
+					if pause(NO_SERVERS_DELAY) then return end
+					continue
+				end
+				if cancelled() then return end
+
+				local server = candidates[math.random(#candidates)]
+				local serverId = server.id
+				triedServers[serverId] = true
+				currentTarget = serverId
+				attempt += 1
+				teleportFailed, teleportFull = false, false
+				log("ТЕЛЕПОРТ", ("попытка %d -> %s (игроков там: %d)"):format(attempt, serverId, server.playing))
+				writeJson(STATE_FILE, { time = hopStarted, reason = code, target = serverId, targetAt = os.time(),
+					playing = server.playing })
+				flushLog()
+
+				local ok, err = pcall(function()
+					TeleportService:TeleportToPlaceInstance(game.PlaceId, serverId, LocalPlayer)
+				end)
+				if not ok then
+					log("ТЕЛЕПОРТ", "ошибка вызова: " .. tostring(err))
+					teleportFailed = true
+				end
+
+				local waited = 0
+				while not teleportFailed and waited < TELEPORT_TIMEOUT do
+					waited += task.wait(0.5)
+				end
+				local retry = teleportFull and RETRY_FULL or RETRY_DELAY
+				log("ТЕЛЕПОРТ", (teleportFailed and "" or "нет ответа " .. TELEPORT_TIMEOUT .. " с, ")
+					.. "другой сервер через " .. retry .. " с")
+				if pause(retry) then
+					saveHere()
+					return
+				end
+			end
+		end)
+	end
+
+	listen(GuiService.ErrorMessageChanged, function(message)
+		if not message or message == "" then return end
+		local leaving = message:find("DisconnectClientInitiated", 1, true) ~= nil
+		local teleportTrouble = message:find("Teleport", 1, true) ~= nil
+
+		if hopping then
+			if not leaving and not teleportTrouble then disconnected = true end
+			log("СВЯЗЬ", message .. (disconnected and "" or " (во время хопа это нормально)"))
+			flushLog()
+		elseif teleportTrouble then
+			log("СВЯЗЬ", message .. ": чужой телепорт не удался, я на месте")
+		elseif leaving then
+			log("СВЯЗЬ", "клиент переводит кто-то другой, жду " .. FOREIGN_TELEPORT_WAIT .. " с")
+			flushLog()
+			task.delay(FOREIGN_TELEPORT_WAIT, function()
+				disconnected = true
+				hop("кик или дисконнект", "чужой переход не закончился за " .. FOREIGN_TELEPORT_WAIT .. " с")
+			end)
+		else
+			disconnected = true
+			local code
+			pcall(function() code = GuiService:GetErrorCode() end)
+			hop("кик или дисконнект", message .. " (код " .. tostring(code) .. ")")
+		end
+	end)
+
+	local FRIEND_MENUS = {
+		{ "MainGUI", "Game", "FriendsOnline" },
+		{ "CrossPlatform", "FriendsOnline" },
+	}
+	local function closeFriendMenus()
+		local gui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if not gui then return false end
+		local closed = false
+		for _, path in ipairs(FRIEND_MENUS) do
+			local obj = gui
+			for _, name in ipairs(path) do
+				obj = obj and obj:FindFirstChild(name)
+			end
+			if obj and obj:IsA("GuiObject") and obj.Visible then
+				obj.Visible = false
+				log("МЕНЮ", "закрыл окно друзей " .. table.concat(path, "/"))
+				closed = true
+			end
+		end
+		return closed
+	end
+	local FRIEND_MENU_WATCH = 20
+	task.spawn(function()
+		local started = os.clock()
+		repeat
+			local ok, closed = pcall(closeFriendMenus)
+			if ok and closed then return end
+			task.wait(1)
+		until os.clock() - started > FRIEND_MENU_WATCH
+	end)
+
+	local function getHigherPriorityBot()
+		local mine = BOT_RANK[LocalPlayer.Name:lower()] or math.huge
+		for _, plr in ipairs(Players:GetPlayers()) do
+			local rank = BOT_RANK[plr.Name:lower()]
+			if plr ~= LocalPlayer and rank and rank < mine then
+				return plr.Name
+			end
+		end
+		return nil
+	end
+
+	local function runsWithoutMe(silence)
+		if phase ~= ROUND or isInRound() then return false end
+		if not board.changedAt or os.clock() - board.changedAt > (silence or 4) then return false end
+		return not roundEndsAt or roundEndsAt - os.clock() > NEARLY_OVER
+	end
+
+	local function countAlive()
+		local count = 0
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr:GetAttribute("Alive") and plr:GetAttribute("Role") then count += 1 end
+		end
+		return count
+	end
+
+	local function poorServer()
+		return #bags >= 2 and bags[#bags] + bags[#bags - 1] < POOR_COINS
+	end
+
+	task.spawn(function()
+		task.wait(STARTUP_GRACE)
+		if not active then return end
+		logArrival()
+
+		local aloneFor, outFor = 0, 0
+		local noted = {}
+		local notedPhase = phaseId
+		local nextStatus = os.clock() + STATUS_EVERY
+
+		local function noteOnce(key, text)
+			if not noted[key] then
+				noted[key] = true
+				log("РЕШЕНИЕ", text)
+			end
+		end
+
+		while task.wait(1) do
+			if not active then break end
+			local playerCount = #Players:GetPlayers()
+			local watched, trouble = pcall(observe, playerCount)
+			local inRound = noteMyRound()
+			if not watched then noteOnce("observe", "наблюдение сломалось: " .. tostring(trouble)) end
+			if notedPhase ~= phaseId then
+				notedPhase, noted = phaseId, {}
+			end
+			if os.clock() >= nextStatus then
+				nextStatus = os.clock() + STATUS_EVERY
+				log("СТАТУС", ("игроков %d; %s"):format(playerCount, describeAll()))
+				if not hopping then saveHere() end
+			end
+			aloneFor = playerCount <= 1 and aloneFor + 1 or 0
+			outFor = runsWithoutMe(2.5) and outFor + 1 or 0
+			if hopping then continue end
+
+			if aloneFor >= (inRound and 60 or ALONE_LIMIT) then
+				hop("сервер пуст", ("один уже %d с, последним вышел %s"):format(aloneFor,
+					lastLeft and (lastLeft.name .. " " .. ago(lastLeft.at)) or "никто"), function()
+					return #Players:GetPlayers() <= 1
+				end)
+				continue
+			end
+
+			local bot = getHigherPriorityBot()
+			if bot and inRound then
+				noteOnce("bot", "здесь мой бот " .. bot .. ", уйду после раунда")
+			elseif bot then
+				hop("встретил своего бота", "здесь " .. bot .. ", уступаю ему я", function()
+					return getHigherPriorityBot() ~= nil and not isInRound()
+				end)
+				continue
+			end
+
+			local alive = outFor >= OUT_CONFIRM and countAlive() or 0
+			if alive > 2 or (alive > 0 and playerCount > MAX_PLAYERS_ON_SERVER and outFor >= LAST_TWO_WAIT) then
+				hop("раунд идёт без меня", ("живых %d, игроков %d, %s"):format(alive, playerCount, describeBoard()), runsWithoutMe)
+				continue
+			elseif phase == BREAK and poorServer() then
+				hop("мало монет", ("за два раунда %d и %d, а надо хотя бы %d"):format(bags[#bags - 1], bags[#bags], POOR_COINS), function()
+					return phase == BREAK
+				end)
+				continue
+			end
+
+			local stuckPhase = phaseId
+			local function samePhase() return phaseId == stuckPhase end
+			if phase == BREAK and phaseClock >= BREAK_LIMIT then
+				hop("сервер завис", ("раунд не начинается: перерыв уже %d с вместо 40"):format(phaseClock), samePhase)
+				continue
+			elseif phase == LOADING and phaseClock >= LOADING_LIMIT then
+				hop("сервер завис", ("карта загружается, но раунд не стартует уже %d с вместо 24"):format(phaseClock), samePhase)
+				continue
+			elseif phase == ROUND and roundEndsAt and os.clock() > roundEndsAt + ROUND_EXTRA then
+				hop("сервер завис", ("раунд должен был закончиться %s"):format(ago(roundEndsAt)), samePhase)
+				continue
+			end
+
+			if phase == ROUND and inRound and not isBagFull then
+				if coinsReadyAt and coinsInRound == 0 and since(coinsReadyAt) >= NO_FIRST_COIN_LIMIT then
+					local _, container = findMap()
+					if countCoins(container) > 0 then
+						hop("автофарм не работает", ("монеты лежат %d с, не собрано ни одной"):format(since(coinsReadyAt)), function()
+							return samePhase() and coinsInRound == 0 and isInRound()
+						end)
+						continue
+					end
+				elseif lastCoinAt and since(lastCoinAt) >= 25 then
+					noteOnce("stall", ("монеты не собираются 25 с (%s), раунд скоро кончится, остаюсь; %s")
+						:format(describeBag(), describeBoard()))
+				elseif not coinsReadyAt and since(phaseAt) >= 20 then
+					if LEAVE_COINLESS_ROUNDS then
+						hop("режим без монет", "режим " .. gameMode, samePhase)
+						continue
+					end
+					noteOnce("coinless", "в этом режиме нет монет, дожидаюсь следующего раунда; " .. describeMap())
+				end
+			end
+		end
+	end)
+
+	return function()
+		active = false
+		for _, connection in ipairs(hopConnections) do connection:Disconnect() end
+		env.__HopWatchdogJobId = nil
+		flushLog()
+	end
+end
+
+local stopHop
+local function setHop(enabled)
+	if enabled and not stopHop then
+		stopHop = startHop()
+	elseif not enabled and stopHop then
+		stopHop()
+		stopHop = nil
+	end
+end
+
+;(function()
+local COLORS = {
+	panel = Color3.fromRGB(42, 42, 44),
+	row = Color3.fromRGB(59, 59, 64),
+	rowHover = Color3.fromRGB(69, 69, 74),
+	line = Color3.fromRGB(82, 82, 86),
+	text = Color3.fromRGB(245, 248, 255),
+	quiet = Color3.fromRGB(160, 160, 172),
+	on = Color3.fromRGB(235, 72, 84),
+	off = Color3.fromRGB(94, 94, 98),
+	close = Color3.fromRGB(196, 70, 90),
+	snow = Color3.fromRGB(255, 255, 255),
+}
+local WIDTH, HEIGHT, SIDE = 600, 340, 150
+
+local function make(class, properties, parent)
+	local inst = Instance.new(class)
+	for name, value in pairs(properties) do inst[name] = value end
+	if inst:IsA("GuiObject") then inst.BorderSizePixel = 0 end
+	inst.Parent = parent
+	return inst
+end
+
+local function round(inst, radius)
+	make("UICorner", { CornerRadius = UDim.new(0, radius) }, inst)
+end
+
+local function label(text, size, color, bold, properties, parent)
+	local inst = make("TextLabel", { BackgroundTransparency = 1, Text = text, TextSize = size, TextColor3 = color,
+		Font = bold and Enum.Font.GothamBold or Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd }, nil)
+	for name, value in pairs(properties) do inst[name] = value end
+	inst.Parent = parent
+	return inst
+end
+
+local guiParent
+pcall(function() guiParent = gethui() end)
+local gui = make("ScreenGui", { Name = "MM2BotMenu", ResetOnSpawn = false, DisplayOrder = 1000,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling }, guiParent or LocalPlayer:WaitForChild("PlayerGui"))
+
+env.__MM2MenuStop = function()
+	running = false
+	for _, connection in ipairs(connections) do connection:Disconnect() end
+	stopFlying()
+	unmute(function() return true end)
+	setOptimization(false, true)
+	setHop(false)
+	local intro = gui.Parent and gui.Parent:FindFirstChild("MM2Intro")
+	if intro then intro:Destroy() end
+	local confirmGui = gui.Parent and gui.Parent:FindFirstChild("MM2Confirm")
+	if confirmGui then confirmGui:Destroy() end
+	gui:Destroy()
+end
+
+local panel = make("Frame", { Name = "Panel", BackgroundColor3 = COLORS.panel, Size = UDim2.fromOffset(WIDTH, HEIGHT),
+	Active = true }, gui)
+round(panel, 12)
+make("UIStroke", { Color = COLORS.line }, panel)
+local panelScale = make("UIScale", {}, panel)
+
+local icon = make("TextButton", { Name = "Icon", BackgroundColor3 = COLORS.panel, Size = UDim2.fromOffset(30, 30),
+	Text = "MM2", TextSize = 9, TextColor3 = COLORS.text, Font = Enum.Font.GothamBold, AutoButtonColor = true }, gui)
+round(icon, 10)
+local iconStroke = make("UIStroke", { Color = COLORS.line, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = 2 }, icon)
+
+local animating = false
+
+local function panelTarget()
+	local screen = gui.AbsoluteSize
+	local fit = math.min(screen.X * 0.56 / WIDTH, screen.Y * 0.62 / HEIGHT)
+	local scale = math.clamp(math.floor(fit * 20) / 20, 0.5, 2)
+	local size = Vector2.new(WIDTH, HEIGHT) * scale
+	local x, y = config.x, config.y
+	if x < 0 then x, y = (screen.X - size.X) / 2, (screen.Y - size.Y) / 2 end
+	return scale, UDim2.fromOffset(math.clamp(x, 4, math.max(4, screen.X - size.X - 4)),
+		math.clamp(y, 24, math.max(24, screen.Y - size.Y - 4)))
+end
+
+local function iconTarget()
+	local screen = gui.AbsoluteSize
+	return UDim2.fromOffset(math.clamp(config.iconX, 4, math.max(4, screen.X - 34)),
+		math.clamp(config.iconY, 4, math.max(4, screen.Y - 34)))
+end
+
+local function place()
+	local screen = gui.AbsoluteSize
+	if animating or screen.X < 1 or screen.Y < 1 then return end
+	panelScale.Scale, panel.Position = panelTarget()
+	icon.Position = iconTarget()
+end
+
+local function setOpen(open)
+	config.open = open
+	panel.Visible, icon.Visible = open, not open
+	place()
+	save()
+end
+
+local function toggleOpen(open)
+	if animating or not gui.Enabled or open == config.open then return end
+	animating = true
+	config.open = open
+	save()
+	local scale, position = panelTarget()
+	local info = TweenInfo.new(0.3, Enum.EasingStyle.Quad,
+		open and Enum.EasingDirection.Out or Enum.EasingDirection.In)
+	local tweens = game:GetService("TweenService")
+	if open then
+		panelScale.Scale, panel.Position = 0.05, iconTarget()
+		panel.Visible, icon.Visible = true, false
+	end
+	tweens:Create(panelScale, info, { Scale = open and scale or 0.05 }):Play()
+	tweens:Create(panel, info, { Position = open and position or iconTarget() }):Play()
+	task.delay(0.32, function()
+		animating = false
+		if not running then return end
+		panel.Visible, icon.Visible = config.open, not config.open
+		place()
+	end)
+end
+
+local function isPress(input)
+	return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
+end
+
+local drag
+connect(UserInputService.InputChanged, function(input)
+	if drag and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+		drag.move(Vector2.new(input.Position.X, input.Position.Y))
+	end
+end)
+connect(UserInputService.InputEnded, function(input)
+	if drag and isPress(input) then
+		local finish = drag.finish
+		drag = nil
+		if finish then finish() end
+		save()
+	end
+end)
+
+local function makeDraggable(handle, onClick)
+	handle.InputBegan:Connect(function(input)
+		if not isPress(input) or animating then return end
+		local shown = config.open and panel or icon
+		local keyX, keyY = config.open and "x" or "iconX", config.open and "y" or "iconY"
+		local from = Vector2.new(input.Position.X, input.Position.Y)
+		local x, y, moved = shown.Position.X.Offset, shown.Position.Y.Offset, false
+		drag = {
+			move = function(point)
+				local delta = point - from
+				if not moved and delta.Magnitude < 5 then return end
+				moved = true
+				config[keyX], config[keyY] = math.max(4, x + delta.X), math.max(4, y + delta.Y)
+				place()
+				config[keyX], config[keyY] = shown.Position.X.Offset, shown.Position.Y.Offset
+			end,
+			finish = function()
+				if not moved and onClick then onClick() end
+			end,
+		}
+	end)
+end
+
+local side = make("Frame", { Name = "Side", BackgroundTransparency = 1, Size = UDim2.new(0, SIDE, 1, 0) }, panel)
+make("Frame", { Name = "Divider", BackgroundColor3 = COLORS.line, BackgroundTransparency = 0.5,
+	Position = UDim2.new(0, SIDE, 0, 10), Size = UDim2.new(0, 1, 1, -20) }, panel)
+
+local title = make("Frame", { Name = "Title", BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 48),
+	Active = true }, side)
+label("MM2", 22, COLORS.on, true, { Size = UDim2.fromScale(1, 1),
+	TextXAlignment = Enum.TextXAlignment.Center }, title)
+
+local header = make("Frame", { Name = "Header", BackgroundTransparency = 1, Position = UDim2.fromOffset(SIDE + 20, 12),
+	Size = UDim2.new(1, -SIDE - 34, 0, 30), Active = true }, panel)
+local pageName = label("", 15, COLORS.text, true, { Position = UDim2.fromOffset(4, 0), Size = UDim2.new(1, -40, 1, 0) }, header)
+local close = make("TextButton", { Name = "Close", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0),
+	Size = UDim2.fromOffset(24, 24), BackgroundColor3 = COLORS.row, Text = "×", TextSize = 18, TextColor3 = COLORS.text,
+	Font = Enum.Font.GothamBold, AutoButtonColor = false }, header)
+round(close, 8)
+close.MouseEnter:Connect(function() close.BackgroundColor3 = COLORS.close end)
+close.MouseLeave:Connect(function() close.BackgroundColor3 = COLORS.row end)
+close.Activated:Connect(function() toggleOpen(false) end)
+makeDraggable(title)
+makeDraggable(header)
+makeDraggable(icon, function() toggleOpen(true) end)
+
+connect(UserInputService.InputBegan, function(input)
+	if input.KeyCode == Enum.KeyCode.Insert and not UserInputService:GetFocusedTextBox() then
+		toggleOpen(not config.open)
+	end
+end)
+
+local function card(inst)
+	round(inst, 7)
+end
+
+local content = make("Frame", { Name = "Content", BackgroundTransparency = 1, Position = UDim2.fromOffset(SIDE + 8, 8),
+	Size = UDim2.new(1, -SIDE - 16, 1, -16) }, panel)
+content.BackgroundColor3, content.BackgroundTransparency, content.ZIndex = Color3.new(0, 0, 0), 0.82, 0
+round(content, 10)
+make("UIStroke", { Color = COLORS.line }, content)
+make("Frame", { BackgroundColor3 = COLORS.line, Position = UDim2.fromOffset(0, 38), Size = UDim2.new(1, 0, 0, 1) }, content)
+
+local userBox = make("Frame", { Name = "User", BackgroundColor3 = COLORS.row, Position = UDim2.new(0, 8, 1, -50),
+	Size = UDim2.new(1, -16, 0, 42) }, side)
+round(userBox, 8)
+local avatar = make("ImageLabel", { BackgroundColor3 = COLORS.line, Position = UDim2.fromOffset(6, 6), Size = UDim2.fromOffset(30, 30),
+	Image = "rbxthumb://type=AvatarHeadShot&id=" .. LocalPlayer.UserId .. "&w=48&h=48" }, userBox)
+round(avatar, 15)
+label(LocalPlayer.Name, 11, COLORS.text, true, { Position = UDim2.fromOffset(42, 0), Size = UDim2.new(1, -46, 1, 0) }, userBox)
+
+local TITLES = { main = "Main / AutoFarm", optimization = "Optimization / FPS", hop = "Hop / Server hop", misc = "Misc / Settings" }
+
+local pages, tabs = {}, {}
+
+local function showTab(name)
+	if not pages[name] then name = "main" end
+	config.tab = name
+	for key, page in pairs(pages) do
+		local active = key == name
+		page.Visible = active
+		tabs[key].button.BackgroundTransparency = active and 0 or 1
+		tabs[key].bar.Visible = active
+		tabs[key].label.TextColor3 = active and COLORS.text or COLORS.quiet
+		tabs[key].icon.TextColor3 = active and COLORS.text or COLORS.quiet
+	end
+	pageName.Text = TITLES[name]
+	save()
+end
+
+local function addTab(order, name, symbol, text)
+	local button = make("TextButton", { Name = name, BackgroundColor3 = COLORS.on, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(8, 52 + (order - 1) * 36), Size = UDim2.new(1, -16, 0, 30),
+		Text = "", AutoButtonColor = false }, side)
+	local bar = make("Frame", { BackgroundColor3 = COLORS.text, Position = UDim2.fromOffset(0, 6),
+		Size = UDim2.fromOffset(3, 18), Visible = false }, button)
+	round(button, 6)
+	local symbolText = label(symbol, 13, COLORS.quiet, true, { Position = UDim2.fromOffset(12, 0),
+		Size = UDim2.new(0, 20, 1, 0), TextXAlignment = Enum.TextXAlignment.Center }, button)
+	local name_ = label(text, 13, COLORS.quiet, true, { Position = UDim2.fromOffset(38, 0),
+		Size = UDim2.new(1, -40, 1, 0) }, button)
+	local page = make("Frame", { Name = name .. "Page", BackgroundTransparency = 1, Position = UDim2.fromOffset(SIDE + 16, 56),
+		Size = UDim2.new(1, -SIDE - 32, 1, -68), Visible = false }, panel)
+	make("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 6) }, page)
+	make("UIScale", { Scale = 0.985 }, page)
+	pages[name], tabs[name] = page, { button = button, bar = bar, icon = symbolText, label = name_, text = text }
+	button.Activated:Connect(function() showTab(name) end)
+	return page
+end
+
+local mainPage = addTab(1, "main", "⌂", "Main")
+local boostPage = addTab(2, "optimization", "⚡", "Optimization")
+
+local function refreshIcon()
+	iconStroke.Color = (config.autoFarm) and COLORS.on or COLORS.line
+end
+
+local refreshers, updateWinter = {}, nil
+local miscPage = addTab(4, "misc", "⚙", "Misc")
+local hopPage = addTab(3, "hop", "⇄", "Hop")
+
+local farmBody = make("Frame", { Name = "FarmBody", BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 62),
+	LayoutOrder = 2, Visible = config.autoFarm }, mainPage)
+
+local function addToggle(page, order, key, title, height, module)
+	local row = make("TextButton", { Name = title, BackgroundColor3 = COLORS.row, Size = UDim2.new(1, 0, 0, height),
+		LayoutOrder = order, Text = "", AutoButtonColor = false }, page)
+	card(row)
+	label(title, 14, COLORS.text, true, { Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -54, 1, 0) }, row)
+	local switch = make("Frame", { Name = "Switch", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0),
+		Size = UDim2.fromOffset(32, 16) }, row)
+	round(switch, 8)
+	local knob = make("Frame", { Name = "Knob", AnchorPoint = Vector2.new(0, 0.5), Size = UDim2.fromOffset(12, 12),
+		BackgroundColor3 = COLORS.text }, switch)
+	round(knob, 6)
+	local hovered = false
+	local function paint()
+		if module and config[key] then
+			row.BackgroundColor3 = COLORS.on
+		else
+			row.BackgroundColor3 = hovered and COLORS.rowHover or COLORS.row
+		end
+	end
+	local function show()
+		local onColor = module and COLORS.panel or COLORS.on
+		switch.BackgroundColor3 = config[key] and onColor or COLORS.off
+		paint()
+		if key == "autoFarm" then farmBody.Visible = config.autoFarm end
+		knob.Position = UDim2.new(0, config[key] and 18 or 2, 0.5, 0)
+		refreshIcon()
+	end
+	row.MouseEnter:Connect(function()
+		hovered = true
+		paint()
+	end)
+	row.MouseLeave:Connect(function()
+		hovered = false
+		paint()
+	end)
+	row.Activated:Connect(function()
+		config[key] = not config[key]
+		log("МЕНЮ", title .. (config[key] and " включён" or " выключен"))
+		if (key == "antiTilt" or key == "autoFarm") and not (config.autoFarm and config.antiTilt) then
+			unmute(function(part) return not isMine(part) end)
+		end
+		if key == "optimization" then setOptimization(config[key]) end
+		if key == "winter" and updateWinter then updateWinter() end
+		if key == "autoHop" then
+			setHop(config.autoHop)
+			hopPage.Accounts.Visible = config.autoHop
+		end
+		show()
+		save()
+	end)
+	show()
+	table.insert(refreshers, show)
+	return row
+end
+
+addToggle(mainPage, 1, "autoFarm", "AutoFarm", 34, true)
+
+local speedRow = make("Frame", { Name = "Speed", BackgroundColor3 = COLORS.row, Size = UDim2.new(0.5, -4, 0, 62), LayoutOrder = 1,
+	Active = true }, farmBody)
+card(speedRow)
+label("Скорость", 13, COLORS.text, true, { Position = UDim2.fromOffset(10, 6), Size = UDim2.fromOffset(66, 18) }, speedRow)
+label("(Optimal speed: 23)", 9, COLORS.quiet, false,
+	{ Position = UDim2.fromOffset(78, 7), Size = UDim2.new(1, -108, 0, 16) }, speedRow)
+local speedText = label("", 13, COLORS.text, true, { Position = UDim2.new(1, -32, 0, 6), Size = UDim2.fromOffset(22, 18),
+	TextXAlignment = Enum.TextXAlignment.Right }, speedRow)
+label("Speed above 23 may get you kicked", 10, Color3.fromRGB(255, 184, 77), false,
+	{ Position = UDim2.fromOffset(10, 43), Size = UDim2.new(1, -20, 0, 16) }, speedRow)
+local track = make("Frame", { Name = "Track", BackgroundColor3 = COLORS.off, Position = UDim2.new(0, 12, 0, 34),
+	Size = UDim2.new(1, -24, 0, 4) }, speedRow)
+round(track, 3)
+local fill = make("Frame", { Name = "Fill", BackgroundColor3 = COLORS.on }, track)
+round(fill, 2)
+local knob = make("Frame", { Name = "Knob", AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(12, 12),
+	BackgroundColor3 = COLORS.text }, track)
+round(knob, 6)
+
+local function showSpeed()
+	local part = (config.speed - MIN_SPEED) / (MAX_SPEED - MIN_SPEED)
+	speedText.Text = tostring(config.speed)
+	fill.Size = UDim2.fromScale(part, 1)
+	knob.Position = UDim2.fromScale(part, 0.5)
+end
+
+speedRow.InputBegan:Connect(function(input)
+	if not isPress(input) then return end
+	local function move(point)
+		local part = math.clamp((point.X - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
+		config.speed = math.floor(MIN_SPEED + part * (MAX_SPEED - MIN_SPEED) + 0.5)
+		showSpeed()
+	end
+	drag = { move = move }
+	move(Vector2.new(input.Position.X, input.Position.Y))
+end)
+showSpeed()
+
+local flingRow = addToggle(farmBody, 2, "antiTilt", "AntiFling", 28)
+flingRow.Position, flingRow.Size = UDim2.new(0.5, 4, 0, 0), UDim2.new(0.5, -4, 0, 28)
+local endRow = addToggle(farmBody, 3, "autoEnd", "AutoEnd", 28)
+endRow.Position, endRow.Size = UDim2.new(0.5, 4, 0, 34), UDim2.new(0.5, -4, 0, 28)
+addToggle(boostPage, 1, "optimization", "FPS fix", 34, true).Size = UDim2.new(0.5, -4, 0, 34)
+setOptimization(config.optimization)
+showTab(config.tab)
+
+do
+	local decor = make("Frame", { Name = "Decor", BackgroundTransparency = 1, ZIndex = 5 }, gui)
+	local decorScale = make("UIScale", {}, decor)
+	local function follow()
+		decorScale.Scale = panelScale.Scale
+		decor.Position = panel.Position
+		decor.Size = UDim2.fromOffset(WIDTH, HEIGHT)
+		decor.Visible = panel.Visible and config.winter
+		icon.Text = config.winter and "❄MM2" or "MM2"
+	end
+	for _, property in ipairs({ "Position", "AbsoluteSize", "Visible" }) do
+		connect(panel:GetPropertyChangedSignal(property), follow)
+	end
+	connect(panelScale:GetPropertyChangedSignal("Scale"), follow)
+	follow()
+	updateWinter = follow
+
+	local random = Random.new()
+
+	local base = make("Frame", { BackgroundColor3 = COLORS.snow, Position = UDim2.fromOffset(2, -4),
+		Size = UDim2.new(1, -4, 0, 9) }, decor)
+	round(base, 5)
+	local x = 8
+	while x < WIDTH - 6 do
+		local size = math.min(random:NextInteger(11, 19), (WIDTH - x) * 2)
+		local bump = make("Frame", { BackgroundColor3 = COLORS.snow, AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromOffset(x, -1), Size = UDim2.fromOffset(size, size) }, decor)
+		round(bump, 10)
+		x += size * 0.6
+	end
+
+	local sky = make("Frame", { Name = "Snowfall", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1),
+		ClipsDescendants = true }, decor)
+	local flakes = {}
+	for _ = 1, 60 do
+		local size = random:NextInteger(1, 2)
+		local dot = make("Frame", { BackgroundColor3 = COLORS.snow, Size = UDim2.fromOffset(size, size),
+			BackgroundTransparency = random:NextNumber(0.15, 0.55) }, sky)
+		round(dot, 2)
+		table.insert(flakes, { dot = dot, x = random:NextNumber(), y = random:NextNumber(),
+			speed = random:NextNumber(0.04, 0.11), phase = random:NextNumber(0, 6.28) })
+	end
+	connect(RunService.RenderStepped, function(dt)
+		if not decor.Visible then return end
+		local now = os.clock()
+		for _, flake in ipairs(flakes) do
+			flake.y += flake.speed * dt
+			if flake.y > 1 then flake.y, flake.x = 0, random:NextNumber() end
+			flake.dot.Position = UDim2.new(flake.x, math.sin(now + flake.phase) * 5, flake.y, 0)
+		end
+	end)
+end
+
+connect(gui:GetPropertyChangedSignal("AbsoluteSize"), place)
+connect(panel:GetPropertyChangedSignal("AbsoluteSize"), place)
+setOpen(config.open)
+log("МЕНЮ", ("готово: AutoFarm %s, скорость %d, AntiFling %s, AutoEnd %s"):format(tostring(config.autoFarm), config.speed,
+	tostring(config.antiTilt), tostring(config.autoEnd)))
+
+local function askUnload()
+	if gui.Parent:FindFirstChild("MM2Confirm") then return end
+	local screen = make("ScreenGui", { Name = "MM2Confirm", ResetOnSpawn = false, DisplayOrder = 1002,
+		IgnoreGuiInset = true }, gui.Parent)
+	local shade = make("TextButton", { BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.5,
+		Size = UDim2.fromScale(1, 1), Text = "", AutoButtonColor = false, Modal = true }, screen)
+	local box = make("Frame", { Active = true, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(300, 140), BackgroundColor3 = COLORS.panel }, shade)
+	round(box, 12)
+	make("UIStroke", { Color = COLORS.line }, box)
+	make("UIScale", { Scale = math.clamp(panelScale.Scale, 0.8, 1.6) }, box)
+	label("Do you want to unload this script?\nThis cannot be undone.", 14, COLORS.text, true,
+		{ Position = UDim2.fromOffset(16, 16), Size = UDim2.new(1, -32, 0, 56), TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Center }, box)
+	local function button(text, x, color)
+		local inst = make("TextButton", { Position = UDim2.fromOffset(x, 90), Size = UDim2.fromOffset(128, 34),
+			BackgroundColor3 = color, Text = text, TextSize = 14, TextColor3 = COLORS.text,
+			Font = Enum.Font.GothamBold }, box)
+		round(inst, 8)
+		return inst
+	end
+	local cancel = button("Cancel", 16, COLORS.row)
+	local confirm = button("Confirm (3)", 156, COLORS.off)
+	confirm.AutoButtonColor = false
+	confirm.TextTransparency = 0.4
+	local ready = false
+	cancel.Activated:Connect(function() screen:Destroy() end)
+	confirm.Activated:Connect(function()
+		if not ready then return end
+		screen:Destroy()
+		env.__MM2MenuStop()
+	end)
+	task.spawn(function()
+		for left = 3, 1, -1 do
+			confirm.Text = ("Confirm (%d)"):format(left)
+			task.wait(1)
+			if not screen.Parent then return end
+		end
+		ready = true
+		confirm.Text, confirm.TextTransparency = "Confirm", 0
+		confirm.BackgroundColor3, confirm.AutoButtonColor = COLORS.on, true
+	end)
+end
+
+do
+	local hopRow = addToggle(hopPage, 1, "autoHop", "Auto server hop", 42, true)
+
+	local help = make("TextButton", { Name = "Help", AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -3, 0, 2),
+		Size = UDim2.fromOffset(11, 11), BackgroundTransparency = 1, Text = "?", TextSize = 8,
+		TextColor3 = COLORS.text, Font = Enum.Font.GothamBold }, hopRow)
+	round(help, 6)
+	local helpStroke = make("UIStroke", { Color = COLORS.text, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, help)
+
+	local tip = make("TextLabel", { Name = "Tip", Position = UDim2.fromOffset(SIDE + 90, 104), Size = UDim2.fromOffset(300, 78),
+		BackgroundColor3 = COLORS.rowHover, TextColor3 = COLORS.text, TextSize = 12, Font = Enum.Font.GothamMedium,
+		TextWrapped = true, Visible = false, ZIndex = 10,
+		Text = "Searches for a low-population server and rejoins the lowest-priority account in your list — if user1 is above user2, user2 will be the one to rejoin." },
+		panel)
+	round(tip, 8)
+	make("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, tip)
+	help.MouseEnter:Connect(function() tip.Visible = true end)
+	help.MouseLeave:Connect(function() tip.Visible = false end)
+	help.Activated:Connect(function()
+		tip.Visible = true
+		task.delay(6, function() tip.Visible = false end)
+	end)
+	connect(hopPage:GetPropertyChangedSignal("Visible"), function() tip.Visible = false end)
+
+	local list = make("ScrollingFrame", { Name = "Accounts", BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 216),
+		LayoutOrder = 2, Visible = config.autoHop, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollBarThickness = 3, ScrollingDirection = Enum.ScrollingDirection.Y }, hopPage)
+	make("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 6) }, list)
+	make("UIPadding", { PaddingLeft = UDim.new(0, 14), PaddingRight = UDim.new(0, 6) }, list)
+
+	local boxes = {}
+	local plus = make("TextButton", { BackgroundColor3 = COLORS.row, Size = UDim2.new(1, 0, 0, 26), LayoutOrder = 1000,
+		Text = "+", TextSize = 18, TextColor3 = COLORS.text, Font = Enum.Font.GothamBold }, list)
+	card(plus)
+
+	local function store()
+		local names = {}
+		for _, box in ipairs(boxes) do table.insert(names, (box.Text:gsub("\n", ""))) end
+		config.accounts = table.concat(names, "\n")
+		refreshBots()
+		save()
+	end
+
+	local function addBox(text)
+		if #boxes >= 20 then return end
+		local index = #boxes + 1
+		local box = make("TextBox", { BackgroundColor3 = COLORS.row, Size = UDim2.new(1, 0, 0, 30), LayoutOrder = index,
+			Text = text, PlaceholderText = "user" .. index, PlaceholderColor3 = COLORS.quiet, TextColor3 = COLORS.text,
+			TextSize = 13, Font = Enum.Font.GothamMedium, ClearTextOnFocus = false }, list)
+		card(box)
+		box:GetPropertyChangedSignal("Text"):Connect(store)
+		boxes[index] = box
+	end
+
+	local saved = string.split(config.accounts, "\n")
+	while #saved > 1 and saved[#saved] == "" do table.remove(saved) end
+	for _, name in ipairs(saved) do addBox(name) end
+	plus.Activated:Connect(function() addBox("") end)
+
+	table.insert(refreshers, function()
+		for _, box in ipairs(boxes) do
+			box.BackgroundColor3, box.TextColor3, box.PlaceholderColor3 = COLORS.row, COLORS.text, COLORS.quiet
+		end
+		plus.BackgroundColor3, plus.TextColor3 = COLORS.row, COLORS.text
+		help.TextColor3, helpStroke.Color = COLORS.text, COLORS.text
+		tip.BackgroundColor3, tip.TextColor3 = COLORS.rowHover, COLORS.text
+	end)
+	setHop(config.autoHop)
+end
+
+local winterRow = addToggle(miscPage, 1, "winter", "Winter", 34, true)
+winterRow.Size = UDim2.fromOffset(230, 34)
+
+do
+	local function readColor(hex, fallback)
+		local ok, color = pcall(Color3.fromHex, hex)
+		return ok and color or Color3.fromHex(fallback)
+	end
+
+	local bindings = {}
+	local roles = { "panel", "row", "rowHover", "line", "text", "quiet", "on", "off" }
+	local function applyTheme()
+		local white = Color3.new(1, 1, 1)
+		local back = readColor(config.bgColor, "2a2a2c")
+		local text = readColor(config.textColor, "f5f8ff")
+		COLORS.panel = back
+		COLORS.row = back:Lerp(white, 0.06)
+		COLORS.rowHover = back:Lerp(white, 0.11)
+		COLORS.line = back:Lerp(white, 0.17)
+		COLORS.off = back:Lerp(white, 0.23)
+		COLORS.on = readColor(config.tabColor, "eb4854")
+		COLORS.text = text
+		COLORS.quiet = text:Lerp(back, 0.35)
+		for _, bound in ipairs(bindings) do bound[1][bound[2]] = COLORS[bound[3]] end
+		for _, refresh in ipairs(refreshers) do refresh() end
+		showTab(config.tab)
+	end
+
+	local pickers = make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 132), LayoutOrder = 2 }, miscPage)
+	make("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, SortOrder = Enum.SortOrder.LayoutOrder,
+		Padding = UDim.new(0, 9) }, pickers)
+	local shows = {}
+
+	local function cursor(parent)
+		local dot = make("Frame", { Name = "Knob", AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(8, 8),
+			BackgroundColor3 = Color3.new(1, 1, 1), ZIndex = 4 }, parent)
+		round(dot, 4)
+		make("UIStroke", { Color = Color3.new(0, 0, 0) }, dot)
+		return dot
+	end
+
+	local function addPicker(order, key, title)
+		local box = make("Frame", { BackgroundColor3 = COLORS.row, Size = UDim2.fromOffset(132, 132),
+			LayoutOrder = order }, pickers)
+		card(box)
+		label(title, 13, COLORS.text, true, { Position = UDim2.fromOffset(10, 5), Size = UDim2.new(1, -20, 0, 18) }, box)
+		local square = make("Frame", { Active = true, Position = UDim2.fromOffset(10, 28), Size = UDim2.fromOffset(112, 76) }, box)
+		local function shade(color, rotation, from, to)
+			local layer = make("Frame", { BackgroundColor3 = color, Size = UDim2.fromScale(1, 1) }, square)
+			make("UIGradient", { Rotation = rotation, Transparency = NumberSequence.new(from, to) }, layer)
+		end
+		shade(Color3.new(1, 1, 1), 0, 0, 1)
+		shade(Color3.new(0, 0, 0), 90, 1, 0)
+		local bar = make("Frame", { Active = true, BackgroundColor3 = Color3.new(1, 1, 1),
+			Position = UDim2.fromOffset(10, 113), Size = UDim2.fromOffset(112, 10) }, box)
+		local points = {}
+		for i = 0, 6 do
+			table.insert(points, ColorSequenceKeypoint.new(i / 6, Color3.fromHSV(i / 6, 1, 1)))
+		end
+		make("UIGradient", { Color = ColorSequence.new(points) }, bar)
+		local dot, mark = cursor(square), cursor(bar)
+		local h, sat, val = 0, 0, 0
+
+		local function draw()
+			square.BackgroundColor3 = Color3.fromHSV(h, 1, 1)
+			dot.Position = UDim2.fromScale(sat, 1 - val)
+			mark.Position = UDim2.fromScale(h, 0.5)
+		end
+		local function load()
+			h, sat, val = readColor(config[key], "2a2a2c"):ToHSV()
+			draw()
+		end
+		local function pick(area, apply)
+			area.InputBegan:Connect(function(input)
+				if not isPress(input) then return end
+				local function move(point)
+					local x = math.clamp((point.X - area.AbsolutePosition.X) / math.max(area.AbsoluteSize.X, 1), 0, 1)
+					local y = math.clamp((point.Y - area.AbsolutePosition.Y) / math.max(area.AbsoluteSize.Y, 1), 0, 1)
+					apply(x, y)
+					config[key] = Color3.fromHSV(h, sat, val):ToHex()
+					draw()
+					applyTheme()
+				end
+				drag = { move = move }
+				move(Vector2.new(input.Position.X, input.Position.Y))
+			end)
+		end
+		pick(square, function(x, y) sat, val = x, 1 - y end)
+		pick(bar, function(x) h = math.min(x, 0.999) end)
+		load()
+		table.insert(shows, load)
+	end
+
+	addPicker(1, "bgColor", "Фон")
+	addPicker(2, "tabColor", "Вкладки")
+	addPicker(3, "textColor", "Текст")
+
+	local reset = make("TextButton", { BackgroundColor3 = COLORS.row, Size = UDim2.fromOffset(230, 30), LayoutOrder = 3,
+		Text = "Reset to default", TextSize = 13, TextColor3 = COLORS.text, Font = Enum.Font.GothamBold }, miscPage)
+	card(reset)
+	reset.Activated:Connect(function()
+		config.bgColor, config.tabColor, config.textColor = "2a2a2c", "eb4854", "f5f8ff"
+		for _, load in ipairs(shows) do load() end
+		applyTheme()
+		save()
+	end)
+
+	local unload = make("TextButton", { BackgroundColor3 = COLORS.row, Size = UDim2.fromOffset(230, 30), LayoutOrder = 4,
+		Text = "Unload", TextSize = 13, TextColor3 = COLORS.text, Font = Enum.Font.GothamBold }, miscPage)
+	card(unload)
+	unload.Activated:Connect(askUnload)
+
+	for _, inst in ipairs(gui:GetDescendants()) do
+		if inst.Name ~= "Knob" then
+			local property = inst:IsA("UIStroke") and "Color" or inst:IsA("GuiObject") and "BackgroundColor3"
+			local list = { property or nil }
+			if inst:IsA("TextLabel") or inst:IsA("TextButton") then table.insert(list, "TextColor3") end
+			for _, name in ipairs(list) do
+				for _, role in ipairs(roles) do
+					if inst[name] == COLORS[role] then
+						table.insert(bindings, { inst, name, role })
+						break
+					end
+				end
+			end
+		end
+	end
+	applyTheme()
+end
+
+local TweenService = game:GetService("TweenService")
+
+local function tween(inst, seconds, goal)
+	TweenService:Create(inst, TweenInfo.new(seconds, Enum.EasingStyle.Sine), goal):Play()
+end
+
+gui.Enabled = false
+
+task.spawn(function()
+	local intro = make("ScreenGui", { Name = "MM2Intro", ResetOnSpawn = false, DisplayOrder = 1001,
+		IgnoreGuiInset = true }, gui.Parent)
+	local shade = make("Frame", { BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1) }, intro)
+	tween(shade, 0.6, { BackgroundTransparency = 0.45 })
+	task.wait(0.9)
+	tween(shade, 0.6, { BackgroundTransparency = 1 })
+	task.wait(0.6)
+	intro:Destroy()
+	if not running then return end
+
+	local function fadeIn(inst)
+		local goal = {}
+		if inst:IsA("GuiObject") then goal.BackgroundTransparency = inst.BackgroundTransparency end
+		if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then goal.TextTransparency = inst.TextTransparency end
+		if inst:IsA("UIStroke") then goal.Transparency = inst.Transparency end
+		if not next(goal) then return end
+		for property in pairs(goal) do inst[property] = 1 end
+		tween(inst, 0.8, goal)
+	end
+	for _, inst in ipairs(gui:GetDescendants()) do fadeIn(inst) end
+	gui.Enabled = true
+	place()
+end)
+end)()
